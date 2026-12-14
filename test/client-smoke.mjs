@@ -198,7 +198,7 @@ test('apply 注册双语词典 + settings.section（order 57 紧跟 exa-distill�
   assert.equal(harness.turnTailSlot.def.inject('session-x').sessionId, 'session-x', 'session 作用域注入 sessionId')
 })
 
-test('Section 就绪态渲染 8 个字段；档位 / 自动恢复 / 输出守门三个下拉', () => {
+test('Section 就绪态渲染全部字段（含上下文感知与预热模型）；档位 / 自动恢复 / 输出守门三个下拉', () => {
   const { exports } = loadClient()
   const harness = fakeCtx()
   exports.apply(harness.ctx)
@@ -208,6 +208,8 @@ test('Section 就绪态渲染 8 个字段；档位 / 自动恢复 / 输出守门
   for (const key of [
     'tierLabel', 'spareOverflowLabel', 'promptBarLabel', 'revealAheadLabel',
     'autoResumeLabel', 'autoResumeMaxLabel', 'autoResumeMinTailLabel', 'outputGuardLabel',
+    'warmupLabel', 'warmupModelsLabel', 'contextAwareLabel', 'contextAwareModelsLabel',
+    'contextAwareToolLabel', 'contextAwareNoteLabel',
   ]) {
     assert.ok(found.ids.has(`refuse-compaction.${key}`), `缺少字段 ${key}`)
   }
@@ -237,6 +239,30 @@ test('Section 交互：下拉改档写 form.set(tier)；开关切换写 form.set
   assert.ok(sw, 'spareOverflow 开关存在')
   sw.node.props.onClick()
   assert.deepEqual(harness.setCalls.at(-1), ['spareOverflow', true])
+})
+
+test('Section 新字段：预热模型 / 上下文感知开关、模型与模板输入', () => {
+  const { exports } = loadClient()
+  const harness = fakeCtx()
+  exports.apply(harness.ctx)
+  const node = harness.settingsSlot.component(harness.settingsSlot.def.inject())
+  const found = collect(node)
+  const switchFor = (key) => found.buttons.find(b => b.node.props['aria-label'] === 'refuse-compaction.' + key)
+  const inputFor = (key) => found.inputs.find(i => i.label === 'refuse-compaction.' + key)
+  const aware = switchFor('contextAwareLabel')
+  assert.ok(aware, 'contextAware 开关存在')
+  assert.equal(aware.node.props['aria-checked'], false, '默认关闭')
+  aware.node.props.onClick()
+  assert.deepEqual(harness.setCalls.at(-1), ['contextAware', true])
+  assert.ok(switchFor('contextAwareToolLabel'), 'contextAwareTool 开关存在')
+  const models = inputFor('contextAwareModelsLabel')
+  assert.ok(models, 'contextAwareModels 输入存在')
+  assert.equal(models.node.props.value, '*')
+  const warmModels = inputFor('warmupModelsLabel')
+  assert.ok(warmModels, 'warmupModels 输入存在')
+  assert.equal(warmModels.node.props.value, '*')
+  const note = inputFor('contextAwareNoteLabel')
+  assert.ok(note, 'contextAwareNote 模板输入存在')
 })
 
 test('Section 加载态 / 不可用态给出提示', () => {
@@ -423,7 +449,7 @@ test('按钮动作：POST 正确路由（compact-now / refuse / quiet×2）', as
 test('zh 词典的关键 key 完整且 en/zh 键集一致（fallback 链安全）', () => {
   const { exports } = loadClient()
   const dict = exports.MESSAGES.zh
-  for (const key of ['sectionLabel', 'intro1', 'intro2', 'tierLabel', 'tierOff', 'tierTemporary', 'tierManual', 'tierForbid', 'spareOverflowLabel', 'promptBarLabel', 'revealAheadLabel', 'reset', 'loading', 'unavailable', 'barAsk', 'barBlocked', 'barAllowed', 'barRefused', 'barCompacted', 'barQueued', 'barRepeat', 'barCompactBtn', 'barRefuseBtn', 'barQuiet3Btn', 'barQuietForeverBtn', 'barBusy', 'whyTemporary', 'whyTemporaryLeft', 'whyForbid', 'whyLinkHold', 'whyManual']) {
+  for (const key of ['sectionLabel', 'intro1', 'intro2', 'tierLabel', 'tierOff', 'tierTemporary', 'tierManual', 'tierForbid', 'spareOverflowLabel', 'promptBarLabel', 'revealAheadLabel', 'warmupLabel', 'warmupDesc', 'reset', 'loading', 'unavailable', 'barAsk', 'barBlocked', 'barAllowed', 'barRefused', 'barCompacted', 'barQueued', 'barRepeat', 'barCompactBtn', 'barRefuseBtn', 'barQuiet3Btn', 'barQuietForeverBtn', 'barBusy', 'whyTemporary', 'whyTemporaryLeft', 'whyForbid', 'whyLinkHold', 'whyManual']) {
     assert.ok(typeof dict[key] === 'string' && dict[key].length > 0, `zh 词典缺 ${key}`)
   }
   assert.deepEqual(Object.keys(dict).sort(), Object.keys(exports.MESSAGES.en).sort())

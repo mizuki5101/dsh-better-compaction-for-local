@@ -51,7 +51,7 @@ function cell(value) {
   return { get: () => value }
 }
 
-function makeConfig({ tier = 'off', spareOverflow = false, promptBar = true, tierThrows = false, autoResume = 'off', autoResumeMax = 2, autoResumeMinTail = 8192, outputGuard = 'auto', warmup = false, warmupIdleMs = 3000, warmupAwaitMaxMs = 60000 } = {}) {
+function makeConfig({ tier = 'off', spareOverflow = false, promptBar = true, tierThrows = false, autoResume = 'off', autoResumeMax = 2, autoResumeMinTail = 8192, outputGuard = 'auto', warmup = false, warmupIdleMs = 3000, warmupAwaitMaxMs = 60000, warmupModels = '*', contextAware = false, contextAwareModels = '*', contextAwareTool = true, contextAwareNote } = {}) {
   return {
     tier: tierThrows ? { get() { throw new Error('cell exploded') } } : cell(tier),
     spareOverflow: cell(spareOverflow),
@@ -63,6 +63,11 @@ function makeConfig({ tier = 'off', spareOverflow = false, promptBar = true, tie
     warmup: cell(warmup),
     warmupIdleMs: cell(warmupIdleMs),
     warmupAwaitMaxMs: cell(warmupAwaitMaxMs),
+    warmupModels: cell(warmupModels),
+    contextAware: cell(contextAware),
+    contextAwareModels: cell(contextAwareModels),
+    contextAwareTool: cell(contextAwareTool),
+    ...(contextAwareNote === undefined ? {} : { contextAwareNote: cell(contextAwareNote) }),
   }
 }
 
@@ -140,11 +145,19 @@ function mockHarness({
   warmup = false,
   warmupIdleMs = 3000,
   warmupAwaitMaxMs = 60000,
+  warmupModels = '*',
+  contextAware = false,
+  contextAwareModels = '*',
+  contextAwareTool = true,
+  contextAwareNote,
   derivedMessages,
 } = {}) {
   const traceStart = readTrace().length
   const listeners = {}
   const routes = new Map()
+  const promptContexts = []
+  const commands = []
+  const toolRegistrations = []
   const ctx = {
     on(event, fn, opts) {
       listeners[event] = fn
@@ -185,17 +198,42 @@ function mockHarness({
       return name === 'connection' && fence !== undefined ? fence : undefined
     },
     inject(deps, cb) {
-      assert.deepEqual([...deps], ['webServer'])
-      cb({
-        webServer: {
-          register(def) {
-            routes.set(def.path, def.handler)
-          },
-        },
+      const names = [...deps]
+      const scope = {
         effect(fn) {
           fn()
         },
-      })
+      }
+      if (names.length === 1 && names[0] === 'webServer') {
+        scope.webServer = {
+          register(def) {
+            routes.set(def.path, def.handler)
+          },
+        }
+        cb(scope)
+        return
+      }
+      if (names.length === 1 && names[0] === 'commands') {
+        scope.commands = {
+          register(def) {
+            commands.push(def)
+            return () => {}
+          },
+        }
+        cb(scope)
+        return
+      }
+      if (names.length === 1 && names[0] === 'systemPrompt') {
+        scope.systemPrompt = {
+          context(def) {
+            promptContexts.push(def)
+            return () => {}
+          },
+        }
+        cb(scope)
+        return
+      }
+      throw new Error('unexpected inject deps: ' + names.join(','))
     },
   }
   sessionCounter += 1
@@ -225,21 +263,33 @@ function mockHarness({
       agent.inbox.nextTurn.push(message)
     },
     options: { provider: 'test-provider', model: 'test-model' },
+    // 真实 Agent 的 model.current() 形状；测试可覆盖 h.agent.model.current。
+    model: { current: () => ({ provider: 'test-provider', model: 'test-model' }) },
+    // agent 作用域的 tools 服务：记录注册/注销，供上下文感知工具断言。
+    ctx: {
+      tools: {
+        register(def) {
+          const record = { def, disposed: false }
+          toolRegistrations.push(record)
+          return () => { record.disposed = true }
+        },
+      },
+    },
   }
-  const config = makeConfig({ tier, spareOverflow, promptBar, tierThrows, autoResume, autoResumeMax, autoResumeMinTail, outputGuard, warmup, warmupIdleMs, warmupAwaitMaxMs })
+  const config = makeConfig({ tier, spareOverflow, promptBar, tierThrows, autoResume, autoResumeMax, autoResumeMinTail, outputGuard, warmup, warmupIdleMs, warmupAwaitMaxMs, warmupModels, contextAware, contextAwareModels, contextAwareTool, contextAwareNote })
   apply(ctx, config)
   // 自动探针：触发一次包装安装（turn=0 → 不记回合、不武装临时窗），
   // 模拟真实时序里 pre-step 先于首次压缩尝试。显式 preStep 调用保持幂等。
   listeners['agent/pre-step']({ agent, messages: [], turn: 0, step: 0, signal: new AbortController().signal, modelSelection: { provider: 'test-provider', model: 'test-model' } }, () => 'next')
-  return { ctx, engine, listeners, routes, session, agent, config, traceStart, sid }
+  return { ctx, engine, listeners, routes, session, agent, config, traceStart, sid, promptContexts, commands, toolRegistrations }
 }
 
 /* --- 事件驱动辅助（对齐真实触发点：pre-step / turn-stopping / 三调用点） --- */
 
-async function preStep(h, turn, messages = []) {
+async function preStep(h, turn, messages = [], selection = { provider: 'test-provider', model: 'test-model' }, step = 1) {
   assert.ok(h.listeners['agent/pre-step'], 'apply 未注册 agent/pre-step')
   const decision = { kind: 'enter' }
-  const returned = await h.listeners['agent/pre-step']({ agent: h.agent, messages, turn, step: 1, signal: new AbortController().signal, modelSelection: { provider: 'test-provider', model: 'test-model' } }, () => decision)
+  const returned = await h.listeners['agent/pre-step']({ agent: h.agent, messages, turn, step, signal: new AbortController().signal, modelSelection: selection }, () => decision)
   assert.equal(returned, decision, 'pre-step 监听器必须透传 next() 的决策')
 }
 
@@ -1674,3 +1724,194 @@ test('自动预热：真实用户插话仍取消（即使同 pre-step 里没压�
   assert.equal(seen.length, 0)
   assert.ok(traceEvents(h.traceStart).some(e => e.ev === 'warmup-skip' && e.stage === 'idle-cancel'))
 })
+
+/* -------------------------------------------------------------------------- */
+/* 13. 上下文感知（实验）+ 预热生效模型门控                                      */
+/* -------------------------------------------------------------------------- */
+
+/** 让 mockHarness 挂载时的 turn=0 探针（异步 pre-step）先跑完，再断言/驱动。 */
+async function flushProbe() {
+  await new Promise(r => setTimeout(r, 0))
+}
+
+function contextNoteOf(h) {
+  const def = h.promptContexts.find(p => p.name === 'refuse-compaction:context-headroom')
+  assert.ok(def, '应注册 systemPrompt.context 贡献')
+  return typeof def.text === 'function' ? def.text({ agent: h.agent, session: h.agent.session }) : def.text
+}
+
+test('上下文感知：schema 默认值（默认关闭、* 路由、工具开、模板含占位符）', () => {
+  const cfg = Config({})
+  assert.equal(cfg.contextAware.get(), false)
+  assert.equal(cfg.contextAwareModels.get(), '*')
+  assert.equal(cfg.contextAwareTool.get(), true)
+  assert.equal(cfg.warmupModels.get(), '*')
+  assert.match(cfg.contextAwareNote.get(), /\{remaining\}/)
+})
+
+test('上下文感知：关闭时不注入、不注册工具（即使占用越过阈值）', async () => {
+  const h = mockHarness({ tokens: 65000, contextAware: false })
+  await flushProbe()
+  await preStep(h, 5)
+  assert.equal(contextNoteOf(h), '', '关闭 → 空文本')
+  assert.equal(h.toolRegistrations.length, 0, '不注册工具')
+})
+
+test('上下文感知：开启且路由命中、占用越过仪表阈值 → 注入余量；未到阈值不注入', async () => {
+  const h = mockHarness({ tokens: 65000, contextAware: true })
+  await flushProbe()
+  await preStep(h, 5)
+  const note = contextNoteOf(h)
+  assert.ok(note.includes('当前上下文余量还有 35000 token'), note)
+  assert.ok(note.includes('65000 / 最大上下文 100000'), note)
+  assert.ok(note.includes('距压缩点 15000 token'), note)
+  assert.ok(note.includes('context_headroom'), note)
+  assert.equal(h.toolRegistrations.length, 1, '命中路由 → 注册查询工具')
+  assert.equal(h.toolRegistrations[0].def.name, 'context_headroom')
+
+  const h2 = mockHarness({ tokens: 63000, contextAware: true }) // 63000 < 80000 × (1−0.2) = 64000
+  await flushProbe()
+  await preStep(h2, 5)
+  assert.equal(contextNoteOf(h2), '', '未达阈值 → 不注入（与仪表同一阈值）')
+  assert.equal(h2.toolRegistrations.length, 1, '工具不依赖阈值：路由命中即可用')
+})
+
+test('上下文感知：只对 contextAwareModels 命中的路由生效（子串、大小写不敏感）', async () => {
+  const h = mockHarness({ tokens: 65000, contextAware: true, contextAwareModels: 'basalt/qwen4-basalt-2' })
+  await flushProbe()
+  await preStep(h, 5)
+  assert.equal(contextNoteOf(h), '', '路由不命中 → 不注入')
+  assert.equal(h.toolRegistrations.length, 0, '路由不命中 → 不注册工具')
+
+  const h2 = mockHarness({ tokens: 65000, contextAware: true, contextAwareModels: 'test-provider/test-model' })
+  await flushProbe()
+  await preStep(h2, 5)
+  assert.ok(contextNoteOf(h2).includes('当前上下文余量还有 35000 token'))
+  assert.equal(h2.toolRegistrations.length, 1)
+
+  const h3 = mockHarness({ tokens: 65000, contextAware: true, contextAwareModels: 'TEST-PROVIDER' })
+  await flushProbe()
+  await preStep(h3, 5)
+  assert.ok(contextNoteOf(h3) !== '', '裸 provider 候选中子串命中、大小写不敏感')
+})
+
+test('上下文感知：路由切换 → 工具随 agent 作用域对账（撤销/重挂）', async () => {
+  const h = mockHarness({ tokens: 65000, contextAware: true, contextAwareModels: 'test-provider/test-model' })
+  await flushProbe()
+  await preStep(h, 5)
+  assert.equal(h.toolRegistrations.length, 1)
+  assert.equal(h.toolRegistrations[0].disposed, false)
+  await preStep(h, 5, [], { provider: 'other', model: 'x' }, 2)
+  assert.equal(h.toolRegistrations[0].disposed, true, '离开命中路由 → 撤销')
+  assert.equal(contextNoteOf(h), '', '路由不命中 → 余量提示隐藏')
+  await preStep(h, 6, [], { provider: 'test-provider', model: 'test-model' }, 1)
+  assert.equal(h.toolRegistrations.length, 2, '回到命中路由 → 重挂')
+  assert.equal(h.toolRegistrations[1].disposed, false)
+})
+
+test('上下文感知：工具在执行时现测余量（每次调用重算，返回发起调用时的值）', async () => {
+  const h = mockHarness({ tokens: 65000, contextAware: true })
+  await flushProbe()
+  await preStep(h, 5)
+  const def = h.toolRegistrations[0].def
+  assert.deepEqual(def.parameters, { type: 'object', properties: {}, additionalProperties: false })
+
+  h.ctx.tokenMeter.measure = () => ({ totalTokens: 30000 })
+  const v1 = await def.execute({}, { agent: h.agent, signal: new AbortController().signal })
+  assert.equal(v1.remainingTokens, 70000)
+  assert.equal(v1.usedTokens, 30000)
+  assert.equal(v1.contextWindow, 100000)
+  assert.equal(v1.compactionPoint, 80000)
+  assert.equal(v1.tokensToCompactionPoint, 50000)
+  assert.equal(v1.route, 'test-provider/test-model')
+  assert.equal(v1.percentUsed, 30)
+
+  h.ctx.tokenMeter.measure = () => ({ totalTokens: 47000 })
+  const v2 = await def.execute({}, { agent: h.agent, signal: new AbortController().signal })
+  assert.equal(v2.remainingTokens, 53000, '第二次调用按执行时的新占用重算')
+  const rendered = def.output.render({}, v2)
+  assert.equal(rendered[0].type, 'text')
+  assert.ok(rendered[0].text.includes('当前上下文余量还有 53000 token'), rendered[0].text)
+  assert.ok(rendered[0].text.includes('路由 test-provider/test-model'))
+})
+
+test('上下文感知：同回合冻结（不逐 step 重算）；新回合重算；降回阈值下隐藏', async () => {
+  const h = mockHarness({ tokens: 65000, contextAware: true })
+  await flushProbe()
+  await preStep(h, 5)
+  const first = contextNoteOf(h)
+  assert.ok(first.includes('35000'))
+  h.ctx.tokenMeter.measure = () => ({ totalTokens: 70000 })
+  await preStep(h, 5, [], { provider: 'test-provider', model: 'test-model' }, 2)
+  assert.equal(contextNoteOf(h), first, '同回合第二步沿用冻结文本，不逐 step 产生新快照')
+  await preStep(h, 6, [], { provider: 'test-provider', model: 'test-model' }, 1)
+  assert.ok(contextNoteOf(h).includes('30000'), '新回合重算')
+  h.ctx.tokenMeter.measure = () => ({ totalTokens: 40000 })
+  await preStep(h, 7, [], { provider: 'test-provider', model: 'test-model' }, 1)
+  assert.equal(contextNoteOf(h), '', '降回阈值以下 → 隐藏')
+})
+
+test('上下文感知：自定义模板占位符 + 关闭工具时 toolHint 为空、不注册工具', async () => {
+  const h = mockHarness({
+    tokens: 65000, contextAware: true, contextAwareTool: false,
+    contextAwareNote: '余量 {remaining}/{window}，占用 {percent}%，压缩点 {point}，距 {toCompaction}。{toolHint}',
+  })
+  await flushProbe()
+  await preStep(h, 5)
+  assert.equal(contextNoteOf(h), '余量 35000/100000，占用 65%，压缩点 80000，距 15000。')
+  assert.equal(h.toolRegistrations.length, 0, '工具关闭 → 不注册')
+})
+
+test('预热门控：warmupModels 不命中 → 不排程、不发预热（trace model-gate）', async () => {
+  const seen = []
+  async function* warmStream(options) { seen.push(options); yield { type: 'finish' } }
+  const h = mockHarness({ warmup: true, warmupIdleMs: 0, warmupModels: 'basalt/qwen4-basalt-2', llmStream: warmStream, derivedMessages: WARM_MESSAGES })
+  await flushProbe()
+  await primeSnapshot(h)
+  await fireCompactionEnd(h)
+  await settleWarmup()
+  assert.equal(seen.length, 0)
+  assert.ok(traceEvents(h.traceStart).some(e => e.ev === 'warmup-skip' && e.why === 'model-gate' && e.stage === 'trigger'))
+  assert.equal(traceEvents(h.traceStart).filter(e => e.ev === 'warmup-scheduled').length, 0)
+})
+
+test('预热门控：warmupModels 命中（完整串/裸 provider）→ 照常预热', async () => {
+  for (const spec of ['test-provider/test-model', 'test-provider']) {
+    const seen = []
+    async function* warmStream(options) { seen.push(options); yield { type: 'finish' } }
+    const h = mockHarness({ warmup: true, warmupIdleMs: 0, warmupModels: spec, llmStream: warmStream, derivedMessages: WARM_MESSAGES })
+    await flushProbe()
+    await primeSnapshot(h)
+    await fireCompactionEnd(h)
+    await settleWarmup()
+    assert.equal(seen.length, 1, `命中 ${spec} 应预热`)
+  }
+})
+
+test('预热门控：排程后路由变了 → run 前复核跳过', async () => {
+  const seen = []
+  async function* warmStream(options) { seen.push(options); yield { type: 'finish' } }
+  const h = mockHarness({ warmup: true, warmupIdleMs: 30, warmupModels: 'test-provider/test-model', llmStream: warmStream, derivedMessages: WARM_MESSAGES })
+  await flushProbe()
+  await primeSnapshot(h)
+  await fireCompactionEnd(h)
+  h.agent.model.current = () => ({ provider: 'other', model: 'x' })
+  await new Promise(r => setTimeout(r, 80))
+  assert.equal(seen.length, 0)
+  assert.ok(traceEvents(h.traceStart).some(e => e.ev === 'warmup-skip' && e.stage === 'run' && e.why === 'model-gate'))
+})
+
+test('预热门控：手动 /warmup 自检不受 warmupModels 限制', async () => {
+  const seen = []
+  async function* warmStream(options) { seen.push(options); yield { type: 'finish' } }
+  const h = mockHarness({ warmup: true, warmupIdleMs: 0, warmupModels: 'basalt/qwen4-basalt-2', llmStream: warmStream, derivedMessages: WARM_MESSAGES })
+  await flushProbe()
+  await primeSnapshot(h)
+  assert.equal(h.commands.length, 1)
+  assert.equal(h.commands[0].name, 'warmup')
+  const res = await h.commands[0].handler({ agent: h.agent, signal: new AbortController().signal })
+  assert.equal(res.kind, 'success', res.text)
+  assert.equal(seen.length, 2, '冷 + 热两次自检流')
+  assert.equal(seen[0].maxTokens, 1)
+})
+

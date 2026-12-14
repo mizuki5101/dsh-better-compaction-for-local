@@ -216,6 +216,12 @@ tar -xzf dsh-refuse-compaction-0.2.10.tgz \
 | `autoResumeMax` | `2` | 连续自动恢复上限；用户自己发消息即重置计数 |
 | `autoResumeMinTail` | `8192` | `recover` 档的压缩门槛：剩余输出空间不足时先压缩，否则只继续 |
 | `outputGuard` | `auto` | 输出预算守门：历史越过压缩点却没被压（被拒/失败）时，把本次请求的 `maxTokens` 压到「窗口 − 已用 − 4096」，避免 provider 直接报超限；**仅在档位非「关闭」时生效**；`off` 关闭 |
+| `warmup` | `false` | 压缩后无感预热（实验）：压缩完成后向模型发一次 maxTokens=1 的 prefill 重读新上下文；新请求在引擎外排队等待预热结束，用户无感。**仅对 `warmupModels` 命中的路由生效** |
+| `warmupModels` | `*` | 预热生效模型：`provider` 或 `provider/model`，逗号/空格分隔，大小写不敏感子串匹配；`*` 或留空 = 全部模型。例：`basalt/qwen4-basalt-2`。手动 `/warmup` 自检不受此门控 |
+| `contextAware` | `false` | 上下文感知（实验）：当占用越过仪表显示阈值（`compactionPoint × (1 − revealAhead)`）时，每轮首个请求前向模型注入「当前上下文余量还有 N token」（`最大上下文 − 当前已用`）；同一回合内文本冻结。**仅对 `contextAwareModels` 命中的路由生效** |
+| `contextAwareModels` | `*` | 上下文感知生效模型：语法与 `warmupModels` 相同（`provider` / `provider/model` / `*`；例：`basalt/qwen4-basalt-2`） |
+| `contextAwareTool` | `true` | 上下文感知开启且路由命中时，在该 agent 作用域注册 `context_headroom` 工具：执行时实时测量并返回发起调用时的余量/已用/窗口/压缩点/占用率，结果于下一步进入模型上下文 |
+| `contextAwareNote` | 见源码 | 余量提示模板；占位符 `{remaining}` `{used}` `{window}` `{point}` `{toCompaction}` `{percent}` `{toolHint}` |
 
 **F1 占用仪表**：上下文距压缩点不足 `revealAhead` 时，对话流最后回合尾部出现仪表条
 ——环形进度（复用 ContextMeter 视觉语言）+ 主文本 `X%（已用 / 压缩点）`（X% =
@@ -230,6 +236,18 @@ tar -xzf dsh-refuse-compaction-0.2.10.tgz \
 未装 → 回退内置 0.8。**对 dsh-compaction-policy 零改动、零桥**。仪表只在
 "活尾回合"展示并轮询，老回合尾巴静默。
 
+### 上下文感知（v0.3.0，实验）
+
+只对 `contextAwareModels` 命中的路由生效（匹配语义与 `dsh-exa-distill` 的 `models` 相同：`provider` 或 `provider/model`，逗号/空格分隔，大小写不敏感子串；`*`/留空 = 全部）。开启 `contextAware` 后：
+
+- **余量注入**：阈值与仪表完全同式 `totalTokens >= compactionPoint × (1 − revealAhead)`。每轮首个 `agent/pre-step` 现算一次，把「当前上下文余量还有 N token」作为 `systemPrompt.context` 运行时上下文贡献（`<system-reminder>` 用户角色快照，与 `dsh-clock-context` 同机制）送进模型；同一回合内沿用该文本，因此 DSH 的 `RuntimeContextProjection` 不会每步追加一条，下一回合才重算。占用降回阈值以下后文本清空（由 DSH 的快照替换语义覆盖旧值）。
+- **查询工具**：`context_headroom`（可用 `contextAwareTool: false` 关闭）只注册在命中路由的 `agent.ctx.tools` 作用域里——路由不命中时该 agent 完全看不到它；路由切换/开关改动在 pre-step 与 `session/event(model/selection|request/header)` 对账，注册/注销可逆。工具在 `execute` 真正执行的那一刻调 `tokenMeter.measure(session)` 现测：`tool/result` 尚未落盘，所以结果就是「发起调用时」的余量，随工具结果在下一步到达模型。返回 `remainingTokens = contextWindow − totalTokens`、`usedTokens`、`contextWindow`、`compactionPoint`、`tokensToCompactionPoint`、`occupancy`、`percentUsed`、`route`。
+- **边界**：拿不到 header/窗口（新会话首步）或测量为 null 时静默不注入，不影响主流程（D3）；模板可经 `contextAwareNote` 改。
+
+### 预热的生效模型（v0.3.0）
+
+`warmup` 原本只受总开关控制，对任何路由都会在压缩后发预热请求。v0.3.0 新增 `warmupModels`：`scheduleWarmup` 排程前门控一次（trace `warmup-skip stage=trigger why=model-gate`），`runWarmup` 在真正发请求前再复核一次（stage=run），路由在空闲窗内被切换也能拦住。手动 `/warmup` 自检不受门控。默认 `*` 保持旧行为；在 profile 里写 `warmupModels: basalt/qwen4-basalt-2` 即只对特定路由预热。
+
 ## 与 dsh-compaction-policy 的关系（致谢）
 
 - 仪表的压缩点计算**直读** [zyd232/dsh-compaction-policy](https://github.com/zyd232/dsh-compaction-policy)
@@ -241,8 +259,8 @@ tar -xzf dsh-refuse-compaction-0.2.10.tgz \
 
 ## 兼容性
 
-- `dsh.verifiedWith: 0.2.3-alpha.2`——在该版本上开发并真机验证（0.2.13 起更新；
-  此前声明为 0.2.2-rc.3，中间版本的接缝未变，故未做代码改动）。
+- `dsh.verifiedWith: 0.3.0-rc.1`——v0.3.0 起在该版本上真机验证：上下文感知的 `systemPrompt.context` 注入与 `agent.ctx.tools` 逐 agent 注册已实测生效。
+  此前在 0.2.3-alpha.2 上验证（0.2.13 起）；中间版本的接缝未变，故未做代码改动。
 - dsh 升级后若内部接缝变化（引擎方法改名等），插件 feature-detect **自禁用**
   （不抛错、不影响 dsh 运行），追踪文件出现 `mount-fail` 事件说明原因。
 - 排查入口：`~/.dsh/refuse-compaction-trace.ndjson`（`mounted` / `mount-fail` /
@@ -269,6 +287,11 @@ tar -xzf dsh-refuse-compaction-0.2.10.tgz \
 | `resume-compact` / `resume-compact-skip` / `resume-compact-fail` | 恢复压缩落地（brokenTurn / 范围 / shadowed）/ 跳过 / 失败降级 |
 | `resume-hold` / `resume-summary-fallback` | 恢复压缩后本回合不再二次压缩 / 无旁路通道时退回引擎自带摘要 |
 | `output-guard` / `output-guard-skip` / `output-guard-error` | 输出预算被压（configured → clamped）/ 压到 1024 以下放弃 / 守门异常 |
+| `warmup-skip` | 预热跳过（stage=trigger/run，why=`model-gate`=路由不命中、`off`、`no-snapshot` 等） |
+| `context-aware-inject` | 某回合首次注入余量提示（remaining/used/window/compactionPoint/threshold/route） |
+| `context-aware-hide` | 占用降回阈值以下，余量提示将随之隐藏 |
+| `context-tool-registered` / `context-tool-unregistered` | 查询工具在 agent 作用域的挂接/撤销（路由命中变化时） |
+| `context-tool-call` | `context_headroom` 工具执行时现测的读数 |
 
 真机验证路径：设置里切"手动拒绝" → 聊到压缩阈值附近 → 看到提示条 →
 点[立即压缩]（忙碌时自动转"已批准：下一个压缩检查点"）或[三回合内不再询问] →
@@ -276,6 +299,7 @@ trace 与对话流状态一致。
 
 ## 版本
 
+- **0.3.0**：新增实验性**上下文感知**（`contextAware` / `contextAwareModels` / `contextAwareTool` / `contextAwareNote`）：占用越过仪表显示阈值后，每轮开头注入上下文余量提示，并按路由在 agent 作用域注册 `context_headroom` 查询工具（执行时现测、下一步返回）。**压缩后无感预热**新增 `warmupModels` 生效模型门控（排程 + 运行前双重校验），不再对所有模型生效；手动 `/warmup` 不受限。设置页新增对应字段与说明。112 项测试全绿。
 - **0.2.19**（实验）：新增**压缩后无感预热**（设置页开关，默认关闭）。开启后，压缩完成
   会立刻向模型发一次只 prefill 的请求（`maxTokens = 1`，不写会话日志、不记账），引导模型
   重读压缩后的新上下文；期间发出的新对话请求暂存在 DSH，等预热完成再送出，用户视角无感。
