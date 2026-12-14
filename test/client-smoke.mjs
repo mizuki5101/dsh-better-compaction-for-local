@@ -210,6 +210,8 @@ test('Section 就绪态渲染全部字段（含上下文感知与预热模型）
     'autoResumeLabel', 'autoResumeMaxLabel', 'autoResumeMinTailLabel', 'outputGuardLabel',
     'warmupLabel', 'warmupModelsLabel', 'contextAwareLabel', 'contextAwareModelsLabel',
     'contextAwareToolLabel', 'contextAwareNoteLabel',
+    'finalDefenseLabel', 'finalDefenseModelsLabel', 'finalDefensePercentLabel',
+    'finalDefenseTokensLabel', 'finalDefenseNoteLabel',
   ]) {
     assert.ok(found.ids.has(`refuse-compaction.${key}`), `缺少字段 ${key}`)
   }
@@ -263,6 +265,56 @@ test('Section 新字段：预热模型 / 上下文感知开关、模型与模板
   assert.equal(warmModels.node.props.value, '*')
   const note = inputFor('contextAwareNoteLabel')
   assert.ok(note, 'contextAwareNote 模板输入存在')
+})
+
+test('Section 新字段：最终防线开关 / 模型 / 百分比 / token 数 / 消息模板', () => {
+  const { exports } = loadClient()
+  const harness = fakeCtx()
+  exports.apply(harness.ctx)
+  const node = harness.settingsSlot.component(harness.settingsSlot.def.inject())
+  const found = collect(node)
+  const switchFor = (key) => found.buttons.find(b => b.node.props['aria-label'] === 'refuse-compaction.' + key)
+  const inputFor = (key) => found.inputs.find(i => i.label === 'refuse-compaction.' + key)
+
+  const guard = switchFor('finalDefenseLabel')
+  assert.ok(guard, 'finalDefense 开关存在')
+  assert.equal(guard.node.props['aria-checked'], false, '默认关闭')
+  guard.node.props.onClick()
+  assert.deepEqual(harness.setCalls.at(-1), ['finalDefense', true])
+
+  const models = inputFor('finalDefenseModelsLabel')
+  assert.ok(models, 'finalDefenseModels 输入存在')
+  assert.equal(models.node.props.value, '*')
+  assert.equal(models.node.props.type, 'text')
+
+  const percent = inputFor('finalDefensePercentLabel')
+  assert.ok(percent, 'finalDefensePercent 输入存在')
+  assert.equal(percent.node.props.type, 'number')
+  assert.equal(percent.node.props.min, 0)
+  assert.equal(percent.node.props.max, 100)
+  percent.node.props.onChange({ currentTarget: { value: '12.5' } })
+  // Field 的草稿态由 fakeReact 的 useState 保持；直接调用 onBlur 提交草稿初值 0
+  percent.node.props.onBlur()
+  assert.deepEqual(harness.setCalls.at(-1), ['finalDefensePercent', 0])
+
+  const tokens = inputFor('finalDefenseTokensLabel')
+  assert.ok(tokens, 'finalDefenseTokens 输入存在')
+  assert.equal(tokens.node.props.type, 'number')
+  assert.equal(tokens.node.props.min, 0)
+
+  const note = inputFor('finalDefenseNoteLabel')
+  assert.ok(note, 'finalDefenseNote 模板输入存在')
+
+  // 词典中英文都补齐了最终防线文案（缺键会让界面显示 key）
+  for (const locale of ['zh', 'en']) {
+    const dict = exports.MESSAGES[locale]
+    for (const key of ['finalDefenseLabel', 'finalDefenseDesc', 'finalDefenseModelsLabel', 'finalDefenseModelsDesc',
+      'finalDefensePercentLabel', 'finalDefensePercentDesc', 'finalDefenseTokensLabel', 'finalDefenseTokensDesc',
+      'finalDefenseNoteLabel', 'finalDefenseNoteDesc']) {
+      assert.ok(typeof dict[key] === 'string' && dict[key].length > 0, locale + ' 词典缺 ' + key)
+    }
+  }
+  assert.deepEqual(Object.keys(exports.MESSAGES.zh).sort(), Object.keys(exports.MESSAGES.en).sort())
 })
 
 test('Section 加载态 / 不可用态给出提示', () => {

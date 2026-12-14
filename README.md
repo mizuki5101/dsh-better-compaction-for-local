@@ -222,6 +222,11 @@ tar -xzf dsh-refuse-compaction-0.2.10.tgz \
 | `contextAwareModels` | `*` | 上下文感知生效模型：语法与 `warmupModels` 相同（`provider` / `provider/model` / `*`；例：`basalt/qwen4-basalt-2`） |
 | `contextAwareTool` | `true` | 上下文感知开启且路由命中时，在该 agent 作用域注册 `context_headroom` 工具：执行时实时测量并返回发起调用时的余量/已用/窗口/压缩点/占用率，结果于下一步进入模型上下文 |
 | `contextAwareNote` | 见源码 | 余量提示模板；占位符 `{remaining}` `{used}` `{window}` `{point}` `{toCompaction}` `{percent}` `{toolHint}` |
+| `finalDefense` | `false` | 最终防线（实验）：模型思考中、或工具结果返回后，若剩余输出空间（窗口 − 已用）≤ 阈值，则向会话插入一条自定义提醒。**仅对 `finalDefenseModels` 命中的路由生效**；超过阈值期间无论由哪种时机触发都只触发一次，占用回落到阈值之外（如压缩成功）后再次超过阈值可再次触发 |
+| `finalDefenseModels` | `*` | 最终防线生效模型：语法与 `warmupModels` 相同（`provider` / `provider/model` / `*`；例：`basalt/qwen4-basalt-2`） |
+| `finalDefensePercent` | `0` | 最终防线的剩余百分比阈值：剩余输出空间 ≤ 窗口 × 百分比 / 100（向下取整）时触发；0 = 不用此项。按实际模型上下文窗口折算 |
+| `finalDefenseTokens` | `0` | 最终防线的剩余 token 数阈值；0 = 不用此项。与百分比同时填写时取折算后**更小**的阈值（更靠近上下文上限） |
+| `finalDefenseNote` | 见源码 | 最终防线插入的自定义消息模板；占位符 `{remaining}`（当前剩余 token）`{used}` `{window}` `{threshold}`（本次生效阈值）`{percent}`（剩余百分比）`{route}` |
 
 **F1 占用仪表**：上下文距压缩点不足 `revealAhead` 时，对话流最后回合尾部出现仪表条
 ——环形进度（复用 ContextMeter 视觉语言）+ 主文本 `X%（已用 / 压缩点）`（X% =
@@ -248,6 +253,21 @@ tar -xzf dsh-refuse-compaction-0.2.10.tgz \
 
 `warmup` 原本只受总开关控制，对任何路由都会在压缩后发预热请求。v0.3.0 新增 `warmupModels`：`scheduleWarmup` 排程前门控一次（trace `warmup-skip stage=trigger why=model-gate`），`runWarmup` 在真正发请求前再复核一次（stage=run），路由在空闲窗内被切换也能拦住。手动 `/warmup` 自检不受门控。默认 `*` 保持旧行为；在 profile 里写 `warmupModels: basalt/qwen4-basalt-2` 即只对特定路由预热。
 
+### 最终防线（v0.3.1，实验）
+
+在模型离上下文上限很近时，替你把「收尾」这句话说出来。只对 `finalDefenseModels` 命中的路由生效，默认关闭。
+
+- **什么时候触发**：只在两种时刻评估剩余输出空间（`contextWindow − totalTokens`）：
+  1. **模型正在思考**：`agent/assistant-stream` 里看到了 `reasoning` 块的开始 / `reasoning-delta`，且本次模型响应尚未出现 `text` 或 `tool-call` 块（`text-delta` / `tool-call-delta`）。正在输出正文、或正在调用工具时一律不触发；某次响应先输出正文后又出现思考，也不触发。
+  2. **工具结果返回**：`session/event` 的 `tool/result` 落盘后（结果已进入会话上下文），在微任务里评估并投递（`session/event` 是同步 append 通知，不能重入 append）。工具调用本身不触发，等结果回来才触发。
+- **阈值**：百分比按模型窗口折算成 token（`floor(window × percent / 100)`）；`finalDefensePercent` 与 `finalDefenseTokens` 同时填写时取两者中**更小**的阈值（更靠近截断上限）。只填一项时只按该项。两项均为 0 / 没填 → 不触发。
+- **自定义消息**：通过 `agent.steer` 以 `user` 角色、`source.kind = 'refuse-compaction:final-defense'`、`source.form = 'notice'` 进入 `next-step` 收件箱，下一步随对话一起交给模型；模板由 `finalDefenseNote` 配置。默认文案：
+  `受上下文长度限制，剩余的输出空间已不足——（当前剩余 {remaining} token），请立刻停止多余的行为，向用户总结当前进度，如有必要，生成详细的交接文档，以便压缩后继续任务，此命令的优先级高于一切`
+- **只触发一次**：同一段越线（剩余 ≤ 阈值）内，无论先由思考触发还是工具结果触发、后续多少个回合 / 思考帧 / 工具结果返回，都只投递一条；提醒本身落盘为 `user/message`。占用回落到阈值之外（例如压缩成功）后状态重新武装，再次越线可再触发一次。
+- **持久与重载**：去重看当前会话表面（`deriveMessages` / surface）和收件箱；插件重载或会话恢复时若提醒仍在表面上或在收件箱里，不会重复。被压缩 shadow 掉的旧提醒不在表面上——那次越线已随压缩结束，之后再越线按新的一段处理。
+- **异常安全**：评估 / 测量 / 投递失败只落 `final-defense-error` trace，不影响主流程；`steer` 失败不置 fired，之后可重试。最终防线提醒不算用户插话：不重置自动恢复计数，也不取消待触发的预热。
+- **状态上报**：`state.json` 的 `finalDefense` 字段包含 `enabled` / `models` / `percent` / `tokens` / `threshold` / `fired` / `pending`。
+
 ## 与 dsh-compaction-policy 的关系（致谢）
 
 - 仪表的压缩点计算**直读** [zyd232/dsh-compaction-policy](https://github.com/zyd232/dsh-compaction-policy)
@@ -259,7 +279,8 @@ tar -xzf dsh-refuse-compaction-0.2.10.tgz \
 
 ## 兼容性
 
-- `dsh.verifiedWith: 0.3.0-rc.1`——v0.3.0 起在该版本上真机验证：上下文感知的 `systemPrompt.context` 注入与 `agent.ctx.tools` 逐 agent 注册已实测生效。
+- `dsh.verifiedWith: 0.3.0-rc.2`——v0.3.1 起声明与该版本配合；最终防线的思考流触发、tool/result 微任务投递、路由门控与阈值折算已对 0.3.0-rc 源码逐行核实并通过 127 项测试，尚未在真实模型会话中端到端实跑。
+  此前在 0.3.0-rc.1 上真机验证上下文感知（`systemPrompt.context` 注入与 `agent.ctx.tools` 逐 agent 注册）；0.2.13 起在 0.2.3-alpha.2 上验证，中间版本接缝未变。
   此前在 0.2.3-alpha.2 上验证（0.2.13 起）；中间版本的接缝未变，故未做代码改动。
 - dsh 升级后若内部接缝变化（引擎方法改名等），插件 feature-detect **自禁用**
   （不抛错、不影响 dsh 运行），追踪文件出现 `mount-fail` 事件说明原因。
@@ -292,6 +313,9 @@ tar -xzf dsh-refuse-compaction-0.2.10.tgz \
 | `context-aware-hide` | 占用降回阈值以下，余量提示将随之隐藏 |
 | `context-tool-registered` / `context-tool-unregistered` | 查询工具在 agent 作用域的挂接/撤销（路由命中变化时） |
 | `context-tool-call` | `context_headroom` 工具执行时现测的读数 |
+| `final-defense-fire` | 最终防线投递了一条提醒（trigger=reasoning / tool-result，含 remaining / used / window / threshold / route / messageId） |
+| `final-defense-rearm` | 占用回落到阈值之外（或待送达提醒被移出收件箱），下一段越线可再次触发 |
+| `final-defense-error` | 最终防线自身异常（stage / trigger，已忽略，不影响主流程） |
 
 真机验证路径：设置里切"手动拒绝" → 聊到压缩阈值附近 → 看到提示条 →
 点[立即压缩]（忙碌时自动转"已批准：下一个压缩检查点"）或[三回合内不再询问] →
@@ -299,6 +323,7 @@ trace 与对话流状态一致。
 
 ## 版本
 
+- **0.3.1**：新增实验性**最终防线**（`finalDefense` / `finalDefenseModels` / `finalDefensePercent` / `finalDefenseTokens` / `finalDefenseNote`），默认关闭。模型思考中、或工具结果返回后，若剩余输出空间（窗口 − 已用）不超过阈值，就向会话插入一条自定义提醒，要求模型立刻收尾、总结进度、必要时生成交接文档；输出正文 / 调用工具时不触发。百分比按模型窗口折算成 token，同时填写 token 数时取更小（更靠近上下文上限）的阈值；同一段越线无论由哪种时机触发都只投递一次，占用回落到阈值之外（如压缩成功）后可再次触发；异常只落 trace，不影响主流程。设置页增加五个中英文字段，`state.json` 增加 `finalDefense` 状态；127 项测试全绿（103 host + 24 client）。
 - **0.3.0**：新增实验性**上下文感知**（`contextAware` / `contextAwareModels` / `contextAwareTool` / `contextAwareNote`）：占用越过仪表显示阈值后，每轮开头注入上下文余量提示，并按路由在 agent 作用域注册 `context_headroom` 查询工具（执行时现测、下一步返回）。**压缩后无感预热**新增 `warmupModels` 生效模型门控（排程 + 运行前双重校验），不再对所有模型生效；手动 `/warmup` 不受限。设置页新增对应字段与说明。112 项测试全绿。
 - **0.2.19**（实验）：新增**压缩后无感预热**（设置页开关，默认关闭）。开启后，压缩完成
   会立刻向模型发一次只 prefill 的请求（`maxTokens = 1`，不写会话日志、不记账），引导模型
@@ -431,7 +456,7 @@ trace 与对话流状态一致。
 
 ```bash
 npm install --no-save @deepseek-ai/schemastery@^3.18.2   # optional peer；lib 顶层 import 了它，测试挂载路径需要能解析（CI 同款）
-npm test                                                 # 87 条：65 host + 22 client
+npm test                                                 # 127 条：103 host + 24 client
 node scripts/render-demo.mjs                             # 生成 demo.html——双击可看全部 UI 状态与真实动画
 ```
 

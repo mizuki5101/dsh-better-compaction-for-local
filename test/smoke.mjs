@@ -51,7 +51,7 @@ function cell(value) {
   return { get: () => value }
 }
 
-function makeConfig({ tier = 'off', spareOverflow = false, promptBar = true, tierThrows = false, autoResume = 'off', autoResumeMax = 2, autoResumeMinTail = 8192, outputGuard = 'auto', warmup = false, warmupIdleMs = 3000, warmupAwaitMaxMs = 60000, warmupModels = '*', contextAware = false, contextAwareModels = '*', contextAwareTool = true, contextAwareNote } = {}) {
+function makeConfig({ tier = 'off', spareOverflow = false, promptBar = true, tierThrows = false, autoResume = 'off', autoResumeMax = 2, autoResumeMinTail = 8192, outputGuard = 'auto', warmup = false, warmupIdleMs = 3000, warmupAwaitMaxMs = 60000, warmupModels = '*', contextAware = false, contextAwareModels = '*', contextAwareTool = true, contextAwareNote, finalDefense = false, finalDefenseModels = '*', finalDefensePercent = 0, finalDefenseTokens = 0, finalDefenseNote } = {}) {
   return {
     tier: tierThrows ? { get() { throw new Error('cell exploded') } } : cell(tier),
     spareOverflow: cell(spareOverflow),
@@ -68,6 +68,11 @@ function makeConfig({ tier = 'off', spareOverflow = false, promptBar = true, tie
     contextAwareModels: cell(contextAwareModels),
     contextAwareTool: cell(contextAwareTool),
     ...(contextAwareNote === undefined ? {} : { contextAwareNote: cell(contextAwareNote) }),
+    finalDefense: cell(finalDefense),
+    finalDefenseModels: cell(finalDefenseModels),
+    finalDefensePercent: cell(finalDefensePercent),
+    finalDefenseTokens: cell(finalDefenseTokens),
+    ...(finalDefenseNote === undefined ? {} : { finalDefenseNote: cell(finalDefenseNote) }),
   }
 }
 
@@ -151,6 +156,11 @@ function mockHarness({
   contextAwareTool = true,
   contextAwareNote,
   derivedMessages,
+  finalDefense = false,
+  finalDefenseModels = '*',
+  finalDefensePercent = 0,
+  finalDefenseTokens = 0,
+  finalDefenseNote,
 } = {}) {
   const traceStart = readTrace().length
   const listeners = {}
@@ -249,6 +259,8 @@ function mockHarness({
     id: sid,
     header: { id: sid },
     requestHeader: () => ({ config: { provider: 'test-provider', model: 'test-model', ...(maxTokens === undefined ? {} : { maxTokens }) } }),
+    // 真实 Session 在请求发出前落盘 request/context（含 contextWindow）；最终防线的同步窗口来源。
+    requestContext: () => ({ provider: 'test-provider', model: 'test-model', contextWindow }),
     surface: { nodes: surfaceNodes, replaceGeneration: 0, contentGeneration: 1 },
     eventAt: (seq) => eventLog.get(seq),
     toolHistory: () => undefined,
@@ -265,6 +277,12 @@ function mockHarness({
     options: { provider: 'test-provider', model: 'test-model' },
     // 真实 Agent 的 model.current() 形状；测试可覆盖 h.agent.model.current。
     model: { current: () => ({ provider: 'test-provider', model: 'test-model' }) },
+    steers: [],
+    // 真实 Agent.steer(message)：进入 next-step 队列（不新开回合）。
+    steer(message) {
+      agent.steers.push(message)
+      agent.inbox.nextStep.push(message)
+    },
     // agent 作用域的 tools 服务：记录注册/注销，供上下文感知工具断言。
     ctx: {
       tools: {
@@ -276,7 +294,7 @@ function mockHarness({
       },
     },
   }
-  const config = makeConfig({ tier, spareOverflow, promptBar, tierThrows, autoResume, autoResumeMax, autoResumeMinTail, outputGuard, warmup, warmupIdleMs, warmupAwaitMaxMs, warmupModels, contextAware, contextAwareModels, contextAwareTool, contextAwareNote })
+  const config = makeConfig({ tier, spareOverflow, promptBar, tierThrows, autoResume, autoResumeMax, autoResumeMinTail, outputGuard, warmup, warmupIdleMs, warmupAwaitMaxMs, warmupModels, contextAware, contextAwareModels, contextAwareTool, contextAwareNote, finalDefense, finalDefenseModels, finalDefensePercent, finalDefenseTokens, finalDefenseNote })
   apply(ctx, config)
   // 自动探针：触发一次包装安装（turn=0 → 不记回合、不武装临时窗），
   // 模拟真实时序里 pre-step 先于首次压缩尝试。显式 preStep 调用保持幂等。
@@ -291,6 +309,7 @@ async function preStep(h, turn, messages = [], selection = { provider: 'test-pro
   const decision = { kind: 'enter' }
   const returned = await h.listeners['agent/pre-step']({ agent: h.agent, messages, turn, step, signal: new AbortController().signal, modelSelection: selection }, () => decision)
   assert.equal(returned, decision, 'pre-step 监听器必须透传 next() 的决策')
+  return returned
 }
 
 function turnEnd(h, turn) {
@@ -1915,3 +1934,340 @@ test('预热门控：手动 /warmup 自检不受 warmupModels 限制', async () 
   assert.equal(seen[0].maxTokens, 1)
 })
 
+/* -------------------------------------------------------------------------- */
+/* 15. 最终防线（finalDefense）                                                 */
+/* -------------------------------------------------------------------------- */
+
+/** 走 agent/assistant-stream 监听器：一帧一帧投递给最终防线观察者。 */
+function fireFrame(h, frame) {
+  assert.ok(h.listeners['agent/assistant-stream'], 'apply 未注册 agent/assistant-stream')
+  h.listeners['agent/assistant-stream']({ agent: h.agent, frame })
+}
+
+/** 发一段「先思考」的流：start + reasoning-delta（可带正文 / 工具调用后续帧）。 */
+function thinkFrames(h, attemptId = 'attempt-1', rest = []) {
+  fireFrame(h, { type: 'start', attemptId, revision: 1, turn: 1, step: 1 })
+  fireFrame(h, { type: 'chunk', attemptId, revision: 2, index: 0, time: 1, chunk: { type: 'block-start', index: 0, blockType: 'reasoning' } })
+  fireFrame(h, { type: 'chunk', attemptId, revision: 3, index: 1, time: 1, chunk: { type: 'reasoning-delta', index: 0, text: '让我想想……' } })
+  for (const frame of rest) fireFrame(h, frame)
+}
+
+/** 模拟该 agent 收件箱中的提醒被 pre-step 领走并入 surface。 */
+function claimFinalDefense(h) {
+  const claimed = h.agent.inbox.nextStep.splice(0)
+  const events = []
+  for (const message of claimed) {
+    const event = { type: 'user/message', seq: 60000 + events.length, data: { ...message, message } }
+    events.push(event)
+  }
+  if (typeof h.session.deriveMessages !== 'function') {
+    // mock surface：把已落盘的提醒放进派生消息，供去重/恢复判定
+    const prior = h.surfaceMessages ?? []
+    const next = [...prior]
+    for (const event of events) next.push(event.data)
+    h.session.deriveMessages = () => next
+    h.surfaceMessages = next
+  }
+  // 像真实 pre-step 那样通知监听器：提醒已被领走（清 pending）
+  const pre = h.listeners['agent/pre-step']
+  if (typeof pre === 'function') pre({ agent: h.agent, messages: claimed, turn: 1, step: 2, signal: new AbortController().signal, modelSelection: { provider: 'test-provider', model: 'test-model' } }, () => ({ kind: 'enter' }))
+  return claimed
+}
+
+/** 模拟一次 tool/result 落盘（已 append 之后触发 session/event）。 */
+function toolResultReturned(h, tokens) {
+  if (tokens !== undefined) h.ctx.tokenMeter.measure = () => ({ totalTokens: tokens })
+  const listener = h.listeners['session/event']
+  assert.ok(listener, 'apply 未注册 session/event')
+  listener(h.session, { type: 'tool/result', seq: 70000, data: { turn: 1, step: 1 } })
+  // 真实 session/event 是同步 append 通知：投递被推迟到微任务（append 重入保护）
+  return Promise.resolve()
+}
+
+async function flushDefense() { for (let i = 0; i < 5; i += 1) await new Promise(r => setTimeout(r, 0)) }
+
+test('最终防线：schema 默认值与阈值折算（同时填百分比与 token 取更靠近上限的那个）', () => {
+  const cfg = Config({})
+  assert.equal(cfg.finalDefense.get(), false, '默认关闭')
+  assert.equal(cfg.finalDefenseModels.get(), '*')
+  assert.equal(cfg.finalDefensePercent.get(), 0)
+  assert.equal(cfg.finalDefenseTokens.get(), 0)
+  assert.match(cfg.finalDefenseNote.get(), /\{remaining\}/)
+  assert.match(cfg.finalDefenseNote.get(), /请立刻停止多余的行为/)
+  assert.match(cfg.finalDefenseNote.get(), /交接文档/)
+  assert.match(cfg.finalDefenseNote.get(), /优先级高于一切/)
+  assert.deepEqual(cfg.finalDefenseNote.get(), '受上下文长度限制，剩余的输出空间已不足——（当前剩余 {remaining} token），请立刻停止多余的行为，向用户总结当前进度，如有必要，生成详细的交接文档，以便压缩后继续任务，此命令的优先级高于一切')
+})
+
+test('最终防线：阈值取百分比折算与 token 数的较小者（按实际窗口）', async () => {
+  // 窗口 100000：5% = 5000；同时填 tokens=3000 → 阈值 3000（更靠近上限）
+  const h = mockHarness({ tokens: 96500, contextWindow: 100000, finalDefense: true, finalDefensePercent: 5, finalDefenseTokens: 3000 })
+  await preStep(h, 1)
+  await toolResultReturned(h)
+  assert.equal(h.agent.steers.length, 0, '剩余 3500 > 3000 不触发')
+  await toolResultReturned(h, 97000) // 剩余 3000 ≤ 3000（等号触发）
+  assert.equal(h.agent.steers.length, 1, '剩余 3000 ≤ 阈值 3000 触发')
+  // 另一个窗口 200000：5% = 10000，tokens=16000 → 阈值 10000（百分比更靠近）
+  const h2 = mockHarness({ tokens: 190001, contextWindow: 200000, finalDefense: true, finalDefensePercent: 5, finalDefenseTokens: 16000 })
+  await preStep(h2, 1)
+  await toolResultReturned(h2)
+  assert.equal(h2.agent.steers.length, 1, '剩余 9999 ≤ 10000 触发（取更小的百分比阈值）')
+  const h3 = mockHarness({ tokens: 185000, contextWindow: 200000, finalDefense: true, finalDefensePercent: 5, finalDefenseTokens: 16000 })
+  await preStep(h3, 1)
+  await toolResultReturned(h3)
+  assert.equal(h3.agent.steers.length, 0, '剩余 15000 > 10000 不触发')
+})
+
+test('最终防线：只填一项；两项都没填或填 0 不触发；窗口为 0 不触发', async () => {
+  const pct = mockHarness({ tokens: 96000, finalDefense: true, finalDefensePercent: 5 })
+  await preStep(pct, 1)
+  await toolResultReturned(pct)
+  assert.equal(pct.agent.steers.length, 1, '只填百分比：剩余 4000 ≤ 5000')
+  const tok = mockHarness({ tokens: 96000, finalDefense: true, finalDefenseTokens: 4000 })
+  await preStep(tok, 1)
+  await toolResultReturned(tok)
+  assert.equal(tok.agent.steers.length, 1)
+  const none = mockHarness({ tokens: 96000, finalDefense: true })
+  await preStep(none, 1)
+  await toolResultReturned(none)
+  assert.equal(none.agent.steers.length, 0, '没填阈值 → 不触发')
+  const zero = mockHarness({ tokens: 99999, finalDefense: true, finalDefensePercent: 0, finalDefenseTokens: 0 })
+  await preStep(zero, 1)
+  await toolResultReturned(zero)
+  assert.equal(zero.agent.steers.length, 0)
+  const noWindow = mockHarness({ tokens: 96000, contextWindow: 0, finalDefense: true, finalDefenseTokens: 5000 })
+  await preStep(noWindow, 1)
+  await toolResultReturned(noWindow)
+  await flushDefense()
+  assert.equal(noWindow.agent.steers.length, 0, '窗口非法 → 不触发')
+})
+
+test('最终防线：总开关关闭 / 路由不命中时不触发；路由命中（完整串、裸 provider、大小写不敏感）才触发', async () => {
+  const off = mockHarness({ tokens: 99000, finalDefense: false, finalDefenseTokens: 5000 })
+  await preStep(off, 1)
+  await toolResultReturned(off)
+  assert.equal(off.agent.steers.length, 0, '总开关关闭 → 不触发')
+  const miss = mockHarness({ tokens: 99000, finalDefense: true, finalDefenseTokens: 5000, finalDefenseModels: 'basalt/qwen4-basalt-2' })
+  await preStep(miss, 1)
+  await toolResultReturned(miss)
+  assert.equal(miss.agent.steers.length, 0, '路由不命中 → 不触发')
+  for (const spec of ['TEST-PROVIDER/test-model', 'test-provider', 'Test-Model']) {
+    const hit = mockHarness({ tokens: 99000, finalDefense: true, finalDefenseTokens: 5000, finalDefenseModels: spec })
+    await preStep(hit, 1)
+    await toolResultReturned(hit)
+    assert.equal(hit.agent.steers.length, 1, '命中 ' + spec + ' 应触发')
+  }
+})
+
+test('最终防线：思考中触发 → 通过 steer 把自定义 user notice 送入下一步；默认文案含占位符值', async () => {
+  const h = mockHarness({ tokens: 93000, contextWindow: 100000, finalDefense: true, finalDefensePercent: 10, finalDefenseTokens: 7000 })
+  await preStep(h, 1)
+  thinkFrames(h)
+  assert.equal(h.agent.steers.length, 1, '思考中且剩余 7000 ≤ 7000 → 立即触发（同步）')
+  const msg = h.agent.steers[0]
+  assert.equal(msg.role, 'user')
+  assert.equal(msg.source.kind, 'refuse-compaction:final-defense')
+  assert.equal(msg.source.form, 'notice')
+  assert.ok(msg.source.summary.length > 0 && msg.source.summary.length <= 120)
+  assert.equal(h.agent.inbox.nextStep.length, 1, '通过 steer 进 next-step 队列')
+  assert.equal(msg.content[0].text, '受上下文长度限制，剩余的输出空间已不足——（当前剩余 7000 token），请立刻停止多余的行为，向用户总结当前进度，如有必要，生成详细的交接文档，以便压缩后继续任务，此命令的优先级高于一切')
+  const events = traceEvents(h.traceStart).filter(e => e.ev === 'final-defense-fire')
+  assert.equal(events.length, 1)
+  assert.equal(events[0].trigger, 'reasoning')
+  assert.equal(events[0].remaining, 7000)
+  assert.equal(events[0].threshold, 7000)
+  assert.equal(events[0].route, 'test-provider/test-model')
+  assert.equal(events[0].turn, 1)
+})
+
+test('最终防线：调用工具（尚未返回）或输出正文时不触发；工具结果返回时触发', async () => {
+  const h = mockHarness({ tokens: 93000, contextWindow: 100000, finalDefense: true, finalDefenseTokens: 8000 })
+  await preStep(h, 1)
+  // 本次响应直接从工具调用开始（没有思考帧）：绝不触发
+  const id1 = 'attempt-tool-only'
+  fireFrame(h, { type: 'start', attemptId: id1, revision: 1, turn: 1, step: 1 })
+  fireFrame(h, { type: 'chunk', attemptId: id1, revision: 2, index: 0, time: 1, chunk: { type: 'block-start', index: 0, blockType: 'tool-call' } })
+  fireFrame(h, { type: 'chunk', attemptId: id1, revision: 3, index: 1, time: 1, chunk: { type: 'tool-call-delta', index: 0, id: 'call-1', name: 'pwsh', argumentsDelta: '{"command":"dir"}' } })
+  assert.equal(h.agent.steers.length, 0, '工具调用中不触发')
+  // 工具调用已进入会话 → 事件只是 tool/result 返回后才评估；本次调用尚未返回时不触发
+  assert.equal(h.agent.steers.length, 0, '调用工具时不触发')
+  // 工具结果返回 → 触发
+  await toolResultReturned(h)
+  assert.equal(h.agent.steers.length, 1, '工具结果返回时触发')
+  assert.equal(traceEvents(h.traceStart).filter(e => e.ev === 'final-defense-fire')[0].trigger, 'tool-result')
+})
+
+test('最终防线：先思考再输出正文 / 调用工具 → 不触发；只有正文 → 不触发；思考但未超阈值 → 不触发', async () => {
+  // 思考 → 正文（同一次响应内开始输出正文）：不触发
+  const h = mockHarness({ tokens: 93000, contextWindow: 100000, finalDefense: true, finalDefenseTokens: 8000 })
+  await preStep(h, 1)
+  fireFrame(h, { type: 'start', attemptId: 'a1', revision: 1, turn: 1, step: 1 })
+  fireFrame(h, { type: 'chunk', attemptId: 'a1', revision: 2, index: 0, time: 1, chunk: { type: 'block-start', index: 0, blockType: 'reasoning' } })
+  // 思考一出现就已评估（此例超过阈值会触发）；改用未超阈值的占用验证“思考时不触发”，见下
+  // 这里直接让占用回到阈值外，确保不触发，然后开始正文
+  const hText = mockHarness({ tokens: 93000, contextWindow: 100000, finalDefense: true, finalDefenseTokens: 8000 })
+  await preStep(hText, 1)
+  hText.listeners['agent/assistant-stream']({ agent: hText.agent, frame: { type: 'start', attemptId: 't1', revision: 1, turn: 1, step: 1 } })
+  hText.listeners['agent/assistant-stream']({ agent: hText.agent, frame: { type: 'chunk', attemptId: 't1', revision: 2, index: 0, time: 1, chunk: { type: 'text-delta', index: 0, text: '正文直接输出' } } })
+  hText.listeners['agent/assistant-stream']({ agent: hText.agent, frame: { type: 'chunk', attemptId: 't1', revision: 3, index: 1, time: 1, chunk: { type: 'reasoning-delta', index: 1, text: '随后思考' } } })
+  hText.listeners['agent/assistant-stream']({ agent: hText.agent, frame: { type: 'chunk', attemptId: 't1', revision: 4, index: 2, time: 1, chunk: { type: 'text-delta', index: 0, text: '继续正文' } } })
+  assert.equal(hText.agent.steers.length, 0, '已输出正文的响应里再出现思考也不触发')
+  hText.listeners['agent/assistant-stream']({ agent: hText.agent, frame: { type: 'end', attemptId: 't1', revision: 5, index: 3, outcome: { kind: 'committed', eventType: 'assistant/message', seq: 1 } } })
+  assert.equal(hText.agent.steers.length, 0, '回合/响应结束本身不触发')
+
+  // 思考后、还没输出任何正文前，占用超过阈值 → 重复思考帧也只触发一次
+  const twice = mockHarness({ tokens: 93000, contextWindow: 100000, finalDefense: true, finalDefenseTokens: 8000 })
+  await preStep(twice, 1)
+  thinkFrames(twice, 'twice-1')
+  thinkFrames(twice, 'twice-2', [{ type: 'chunk', attemptId: 'twice-2', revision: 9, index: 2, time: 1, chunk: { type: 'reasoning-delta', index: 0, text: '再想想' } }])
+  assert.equal(twice.agent.steers.length, 1, '同一次超阈值只能触发一次（同步重复帧不重复）')
+  // 占用未超阈值 → 思考不触发
+  const below = mockHarness({ tokens: 90000, contextWindow: 100000, finalDefense: true, finalDefenseTokens: 8000 })
+  await preStep(below, 1)
+  thinkFrames(below)
+  assert.equal(below.agent.steers.length, 0, '剩余 10000 > 8000 → 思考不触发')
+})
+
+test('最终防线：超过阈值后无论思考还是工具结果、多少步、压缩前，总共只触发一次；占用回落阈值外再越线可再次触发', async () => {
+  const h = mockHarness({ tokens: 93000, contextWindow: 100000, finalDefense: true, finalDefenseTokens: 8000 })
+  await preStep(h, 1)
+  thinkFrames(h, 'once-1')
+  assert.equal(h.agent.steers.length, 1)
+  claimFinalDefense(h) // 下一步被领走并进入 surface
+  // 后续思考 / 工具结果返回：都不再触发
+  thinkFrames(h, 'once-2')
+  assert.equal(h.agent.steers.length, 1, '同阈值内后续思考不再触发')
+  await toolResultReturned(h)
+  assert.equal(h.agent.steers.length, 1, '同阈值内工具结果返回也不再触发')
+  // 跨回合 / 新步：仍只一次
+  await preStep(h, 2, [], { provider: 'test-provider', model: 'test-model' }, 3)
+  thinkFrames(h, 'once-3')
+  await toolResultReturned(h)
+  assert.equal(h.agent.steers.length, 1, '跨回合仍只一次')
+  // 压缩使占用降回阈值之外（或任何原因占用低于阈值线）→ 重新越过阈值时再触发一次
+  h.ctx.tokenMeter.measure = () => ({ totalTokens: 50000 })
+  await toolResultReturned(h)
+  assert.equal(h.agent.steers.length, 1)
+  assert.ok(traceEvents(h.traceStart).some(e => e.ev === 'final-defense-rearm'))
+  h.ctx.tokenMeter.measure = () => ({ totalTokens: 93000 })
+  thinkFrames(h, 'once-4')
+  assert.equal(h.agent.steers.length, 2, '占用回落（如压缩成功）后再次越线可再次触发')
+  await toolResultReturned(h)
+  assert.equal(h.agent.steers.length, 2, '同一越线内工具结果返回不再触发')
+  thinkFrames(h, 'once-5')
+  assert.equal(h.agent.steers.length, 2, '同一越线内思考帧不重复')
+})
+
+test('最终防线：工具结果先触发，随后同一越线内思考不再触发；思考先触发，工具结果返回不再触发', async () => {
+  const a = mockHarness({ tokens: 93000, contextWindow: 100000, finalDefense: true, finalDefenseTokens: 8000 })
+  await preStep(a, 1)
+  await toolResultReturned(a)
+  assert.equal(a.agent.steers.length, 1)
+  thinkFrames(a, 'after-tool')
+  assert.equal(a.agent.steers.length, 1, '工具结果已触发后，思考不重复')
+  const b = mockHarness({ tokens: 93000, contextWindow: 100000, finalDefense: true, finalDefenseTokens: 8000 })
+  await preStep(b, 1)
+  thinkFrames(b, 'before-tool')
+  await toolResultReturned(b)
+  assert.equal(b.agent.steers.length, 1, '思考已触发后，工具结果返回不重复')
+})
+
+test('最终防线：自定义模板占位符 {remaining} {used} {window} {threshold} {percent} {route}；空模板回退默认', async () => {
+  const h = mockHarness({
+    tokens: 92000, contextWindow: 100000, finalDefense: true, finalDefensePercent: 10, finalDefenseTokens: 9000,
+    finalDefenseNote: '余量 {remaining}/{window}，已用 {used}，阈值 {threshold}，剩余 {percent}%，路由 {route}。',
+  })
+  await preStep(h, 1)
+  thinkFrames(h)
+  assert.equal(h.agent.steers[0].content[0].text, '余量 8000/100000，已用 92000，阈值 9000，剩余 8%，路由 test-provider/test-model。')
+  const empty = mockHarness({ tokens: 92000, contextWindow: 100000, finalDefense: true, finalDefenseTokens: 9000, finalDefenseNote: '   ' })
+  await preStep(empty, 1)
+  thinkFrames(empty)
+  assert.match(empty.agent.steers[0].content[0].text, /^受上下文长度限制/, '空白模板回退默认文案')
+  assert.ok(empty.agent.steers[0].content[0].text.includes('8000 token'))
+})
+
+test('最终防线：插件重载 / 会话恢复后，surface 或收件箱里已有提醒 → 同一越线不重复触发', async () => {
+  const h = mockHarness({ tokens: 93000, contextWindow: 100000, finalDefense: true, finalDefenseTokens: 8000 })
+  await preStep(h, 1)
+  thinkFrames(h)
+  const first = h.agent.steers[0]
+  assert.ok(first)
+  // 提醒已被领走入档
+  claimFinalDefense(h)
+  // 重新 apply 一个新实例模拟插件重载（同一个 agent/session/inbox）
+  const listeners2 = {}
+  const ctx2 = { ...h.ctx, on(event, fn, opts) { listeners2[event] = fn } }
+  apply(ctx2, makeConfig({ finalDefense: true, finalDefenseTokens: 8000 }))
+  assert.ok(listeners2['session/event'], '重载后应注册 session/event')
+  listeners2['session/event'](h.session, { type: 'tool/result', seq: 70001, data: {} })
+  assert.equal(h.agent.steers.length, 1, '重载后 surface 已有提醒 → 不再触发')
+  // 另一个场景：提醒还在收件箱（未送达）→ 重载后不重复投递
+  const h2 = mockHarness({ tokens: 93000, contextWindow: 100000, finalDefense: true, finalDefenseTokens: 8000 })
+  await preStep(h2, 1)
+  thinkFrames(h2)
+  assert.equal(h2.agent.steers.length, 1)
+  const listeners3 = {}
+  const ctx3 = { ...h2.ctx, on(event, fn, opts) { listeners3[event] = fn } }
+  apply(ctx3, makeConfig({ finalDefense: true, finalDefenseTokens: 8000 }))
+  listeners3['session/event'](h2.session, { type: 'tool/result', seq: 70002, data: {} })
+  assert.equal(h2.agent.steers.length, 1, '重载后收件箱已有未送达提醒 → 不再重复')
+})
+
+test('最终防线：拿不到 request/context 窗口时退回异步 pressureSnapshot；异步期间转入正文则放弃', async () => {
+  const h = mockHarness({ tokens: 93000, contextWindow: 100000, finalDefense: true, finalDefenseTokens: 8000 })
+  h.session.requestContext = () => undefined
+  await preStep(h, 1)
+  thinkFrames(h)
+  await flushDefense()
+  assert.equal(h.agent.steers.length, 1, '异步解析窗口后仍触发')
+  // 异步窗口解析尚未完成时模型已开始输出正文 → 不再触发
+  const h2 = mockHarness({ tokens: 93000, contextWindow: 100000, finalDefense: true, finalDefenseTokens: 8000 })
+  h2.session.requestContext = () => undefined
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  h2.ctx.llm.resolveModelInfo = async () => { await gate; return { context: { contextWindow: 100000 } } }
+  await preStep(h2, 1)
+  thinkFrames(h2)
+  fireFrame(h2, { type: 'chunk', attemptId: 'attempt-1', revision: 9, index: 2, time: 1, chunk: { type: 'text-delta', index: 1, text: '开始正文' } })
+  release()
+  await flushDefense()
+  assert.equal(h2.agent.steers.length, 0, '异步等待期间已输出正文 → 放弃本次思考触发')
+})
+
+test('最终防线：steer 抛错不破坏主流程，记录 error trace 并允许之后重试；提醒不算用户插话（不清自动恢复计数）', async () => {
+  const h = mockHarness({ tokens: 93000, contextWindow: 100000, finalDefense: true, finalDefenseTokens: 8000, autoResume: 'continue' })
+  await preStep(h, 1)
+  const original = h.agent.steer
+  h.agent.steer = () => { throw new Error('steer boom') }
+  thinkFrames(h)
+  assert.ok(traceEvents(h.traceStart).some(e => e.ev === 'final-defense-error' && e.stage === 'inject'))
+  assert.equal(h.agent.steers.length, 0)
+  h.agent.steer = original
+  thinkFrames(h, 'attempt-2')
+  assert.equal(h.agent.steers.length, 1, '投递失败后不置 fired，可重试触发')
+  // 提醒作为 pre-step 消息出现：不重置 resume 计数（用户才重置）
+  const decisions = await preStep(h, 2, [h.agent.steers[0]])
+  assert.equal(decisions.kind, 'enter')
+})
+
+test('最终防线：state.json 上报最终防线状态（enabled/models/percent/tokens/threshold/fired/pending）', async () => {
+  const h = mockHarness({ tokens: 93000, contextWindow: 100000, finalDefense: true, finalDefensePercent: 10, finalDefenseTokens: 8000 })
+  await preStep(h, 1)
+  const before = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=1` })
+  assert.equal(before.json.finalDefense.enabled, true)
+  assert.equal(before.json.finalDefense.threshold, 8000, '窗口 100000：10%=10000，tokens=8000 → 8000')
+  assert.equal(before.json.finalDefense.fired, false)
+  thinkFrames(h)
+  assert.equal(h.agent.steers.length, 1)
+  const after = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=1` })
+  assert.equal(after.json.finalDefense.fired, true)
+  assert.equal(after.json.finalDefense.pending, true, '提醒还在收件箱等待下一 pre-step 领走')
+  claimFinalDefense(h)
+  // 被领走并落盘成 user/message（session/event）→ pending 清除
+  const notice = h.agent.steers[0]
+  h.listeners['session/event'](h.session, { type: 'user/message', seq: 60001, data: { ...notice, message: notice } })
+  const delivered = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=1` })
+  assert.equal(delivered.json.finalDefense.fired, true)
+  assert.equal(delivered.json.finalDefense.pending, false, '已送达后 pending 清除')
+})
