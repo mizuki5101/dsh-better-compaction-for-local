@@ -1,5 +1,5 @@
 /**
- * dsh-refuse-compaction client 侧冒烟测试：在 vm 沙箱里加载 lib/client.js
+ * dsh-better-compaction-for-local client 侧冒烟测试：在 vm 沙箱里加载 lib/client.js
  * （stub window.__ModuleLoader__ / React / ctx），验证设置区块与对话内提示条的
  * 注册、渲染与按钮动作路径。
  *
@@ -60,7 +60,7 @@ function loadClient(reactOptions) {
   }
   vm.runInNewContext(source, sandbox, { filename: 'client.js' })
   assert.ok(loadOpts, 'client.js 必须调用 window.__ModuleLoader__.load')
-  assert.equal(loadOpts.id, 'dsh-refuse-compaction', 'ModuleLoader id 必须等于包名（否则重复工厂注册 → web boot 崩）')
+  assert.equal(loadOpts.id, 'dsh-better-compaction-for-local', 'ModuleLoader id 必须等于包名（否则重复工厂注册 → web boot 崩）')
   const { React, calls, setters } = fakeReact(reactOptions)
   const exports = loadOpts.factory((name) => {
     if (name === 'react') return React
@@ -92,6 +92,19 @@ function fakeCtx({ ns = 'refuse-compaction' } = {}) {
       return () => {}
     },
   }
+  // ctx.inject(['uiSession'], cb) 的可选注入替身：收集 pending interaction，
+  // 供引导压缩（GuidedComposer 接管）测试使用。
+  const pendingInteractions = new Map()
+  const uiSession = {
+    registerPendingInteraction(precedence) {
+      assert.equal(typeof precedence, 'function')
+      return (interaction, delegate) => {
+        if (pendingInteractions.has(interaction.key)) throw new Error('duplicate pending interaction')
+        pendingInteractions.set(interaction.key, interaction)
+        return () => { pendingInteractions.delete(interaction.key) }
+      }
+    },
+  }
   const ctx = {
     locale: {
       bind: (nsBound) => (key) => `${nsBound}.${key}`,
@@ -112,6 +125,11 @@ function fakeCtx({ ns = 'refuse-compaction' } = {}) {
       },
     },
     slots,
+    inject(deps, cb) {
+      if (Array.isArray(deps) && deps.includes('uiSession')) {
+        cb({ uiSession, effect(fn) { fn(); return () => {} } })
+      }
+    },
     effect(fn) {
       fn()
     },
@@ -125,6 +143,8 @@ function fakeCtx({ ns = 'refuse-compaction' } = {}) {
     get slotRegistrations() { return slotRegistrations },
     get settingsSlot() { return slotRegistrations.find(r => r.def.name === 'settings.section') },
     get turnTailSlot() { return slotRegistrations.find(r => r.def.name === 'conversation.chat.turnTail') },
+    get composerSlot() { return slotRegistrations.find(r => r.def.name === 'conversation.composer') },
+    pendingInteractions,
     form,
   }
 }
@@ -175,6 +195,19 @@ function collect(node) {
   return { ids, buttons, selects, inputs, texts: texts.join('') }
 }
 
+/** 用指定 value 覆盖 READY 渲染设置区块（功能开关 / 子项可见性测试用）。 */
+function sectionWith(valuePatch = {}) {
+  const loaded = loadClient()
+  const harness = fakeCtx()
+  harness.form.getSnapshot = () => ({ ...READY, value: { ...READY.value, ...valuePatch } })
+  loaded.exports.apply(harness.ctx)
+  const node = harness.settingsSlot.component(harness.settingsSlot.def.inject())
+  const found = collect(node)
+  const switchFor = (key) => found.buttons.find(b => b.node.props['aria-label'] === 'refuse-compaction.' + key)
+  const inputFor = (key) => found.inputs.find(i => i.label === 'refuse-compaction.' + key)
+  return { loaded, harness, found, switchFor, inputFor }
+}
+
 test('client 加载：id=包名，导出 apply/inject/MESSAGES/barText', () => {
   const { exports } = loadClient()
   assert.equal(typeof exports.apply, 'function')
@@ -198,22 +231,20 @@ test('apply 注册双语词典 + settings.section（order 57 紧跟 exa-distill�
   assert.equal(harness.turnTailSlot.def.inject('session-x').sessionId, 'session-x', 'session 作用域注入 sessionId')
 })
 
-test('Section 就绪态渲染全部字段（含上下文感知与预热模型）；档位 / 自动恢复 / 输出守门三个下拉', () => {
-  const { exports } = loadClient()
-  const harness = fakeCtx()
-  exports.apply(harness.ctx)
-  const props = harness.settingsSlot.def.inject()
-  const node = harness.settingsSlot.component(props)
-  const found = collect(node)
+test('Section 默认态：基础字段都在；实验功能与自动恢复默认关闭时子设置隐藏；三个下拉照旧', () => {
+  const { found } = sectionWith()
   for (const key of [
-    'tierLabel', 'spareOverflowLabel', 'promptBarLabel', 'revealAheadLabel',
-    'autoResumeLabel', 'autoResumeMaxLabel', 'autoResumeMinTailLabel', 'outputGuardLabel',
-    'warmupLabel', 'warmupModelsLabel', 'contextAwareLabel', 'contextAwareModelsLabel',
-    'contextAwareToolLabel', 'contextAwareNoteLabel',
-    'finalDefenseLabel', 'finalDefenseModelsLabel', 'finalDefensePercentLabel',
-    'finalDefenseTokensLabel', 'finalDefenseNoteLabel',
+    'tierLabel', 'spareOverflowLabel', 'promptBarLabel', 'guidedCompactionLabel', 'revealAheadLabel',
+    'autoResumeLabel', 'outputGuardLabel', 'warmupLabel', 'contextAwareLabel', 'finalDefenseLabel',
   ]) {
     assert.ok(found.ids.has(`refuse-compaction.${key}`), `缺少字段 ${key}`)
+  }
+  for (const key of [
+    'guidedKeepRoundsLabel', 'autoResumeMaxLabel', 'autoResumeMinTailLabel',
+    'warmupModelsLabel', 'contextAwareModelsLabel', 'contextAwareToolLabel', 'contextAwareNoteLabel',
+    'finalDefenseModelsLabel', 'finalDefensePercentLabel', 'finalDefenseTokensLabel', 'finalDefenseNoteLabel',
+  ]) {
+    assert.equal(found.ids.has(`refuse-compaction.${key}`), false, `功能关闭时不应显示子项 ${key}`)
   }
   assert.equal(found.selects.length, 3, '档位 / 自动恢复 / 输出守门都是下拉选择')
   // h('select', props, options.map(...)) 的 children 是嵌套一层的数组
@@ -243,51 +274,56 @@ test('Section 交互：下拉改档写 form.set(tier)；开关切换写 form.set
   assert.deepEqual(harness.setCalls.at(-1), ['spareOverflow', true])
 })
 
-test('Section 新字段：预热模型 / 上下文感知开关、模型与模板输入', () => {
-  const { exports } = loadClient()
-  const harness = fakeCtx()
-  exports.apply(harness.ctx)
-  const node = harness.settingsSlot.component(harness.settingsSlot.def.inject())
-  const found = collect(node)
-  const switchFor = (key) => found.buttons.find(b => b.node.props['aria-label'] === 'refuse-compaction.' + key)
-  const inputFor = (key) => found.inputs.find(i => i.label === 'refuse-compaction.' + key)
-  const aware = switchFor('contextAwareLabel')
-  assert.ok(aware, 'contextAware 开关存在')
-  assert.equal(aware.node.props['aria-checked'], false, '默认关闭')
-  aware.node.props.onClick()
-  assert.deepEqual(harness.setCalls.at(-1), ['contextAware', true])
-  assert.ok(switchFor('contextAwareToolLabel'), 'contextAwareTool 开关存在')
-  const models = inputFor('contextAwareModelsLabel')
+test('Section 条件显示：预热 / 上下文感知关闭时隐藏子项，开启后才显示且仍能写回开关', () => {
+  const off = sectionWith()
+  const warmupOff = off.switchFor('warmupLabel')
+  assert.ok(warmupOff, 'warmup 开关存在')
+  assert.equal(warmupOff.node.props['aria-checked'], false, '预热默认关闭')
+  assert.equal(off.inputFor('warmupModelsLabel'), undefined, '预热关闭 → 不显示 warmupModels')
+  const awareOff = off.switchFor('contextAwareLabel')
+  assert.ok(awareOff, 'contextAware 开关存在')
+  assert.equal(awareOff.node.props['aria-checked'], false, '默认关闭')
+  assert.equal(off.inputFor('contextAwareModelsLabel'), undefined, '关闭 → 不显示模型')
+  assert.equal(off.inputFor('contextAwareToolLabel'), undefined, '关闭 → 不显示工具开关')
+  assert.equal(off.inputFor('contextAwareNoteLabel'), undefined, '关闭 → 不显示模板')
+  warmupOff.node.props.onClick()
+  assert.deepEqual(off.harness.setCalls.at(-1), ['warmup', true])
+  awareOff.node.props.onClick()
+  assert.deepEqual(off.harness.setCalls.at(-1), ['contextAware', true])
+
+  const on = sectionWith({ warmup: true, contextAware: true })
+  assert.equal(on.switchFor('warmupLabel').node.props['aria-checked'], true)
+  assert.equal(on.inputFor('warmupModelsLabel').node.props.value, '*')
+  assert.equal(on.switchFor('contextAwareLabel').node.props['aria-checked'], true)
+  const models = on.inputFor('contextAwareModelsLabel')
   assert.ok(models, 'contextAwareModels 输入存在')
   assert.equal(models.node.props.value, '*')
-  const warmModels = inputFor('warmupModelsLabel')
-  assert.ok(warmModels, 'warmupModels 输入存在')
-  assert.equal(warmModels.node.props.value, '*')
-  const note = inputFor('contextAwareNoteLabel')
-  assert.ok(note, 'contextAwareNote 模板输入存在')
+  assert.ok(on.switchFor('contextAwareToolLabel'), 'contextAwareTool 开关存在')
+  assert.ok(on.inputFor('contextAwareNoteLabel'), 'contextAwareNote 模板输入存在')
+  on.switchFor('contextAwareLabel').node.props.onClick()
+  assert.deepEqual(on.harness.setCalls.at(-1), ['contextAware', false], '关闭写回 false')
 })
 
-test('Section 新字段：最终防线开关 / 模型 / 百分比 / token 数 / 消息模板', () => {
-  const { exports } = loadClient()
-  const harness = fakeCtx()
-  exports.apply(harness.ctx)
-  const node = harness.settingsSlot.component(harness.settingsSlot.def.inject())
-  const found = collect(node)
-  const switchFor = (key) => found.buttons.find(b => b.node.props['aria-label'] === 'refuse-compaction.' + key)
-  const inputFor = (key) => found.inputs.find(i => i.label === 'refuse-compaction.' + key)
-
-  const guard = switchFor('finalDefenseLabel')
+test('Section 条件显示：最终防线关闭时隐藏子项；开启后模型/百分比/token 数/模板可用，词典齐全', () => {
+  const off = sectionWith()
+  const guard = off.switchFor('finalDefenseLabel')
   assert.ok(guard, 'finalDefense 开关存在')
   assert.equal(guard.node.props['aria-checked'], false, '默认关闭')
+  assert.equal(off.inputFor('finalDefenseModelsLabel'), undefined, '关闭 → 不显示模型')
+  assert.equal(off.inputFor('finalDefensePercentLabel'), undefined, '关闭 → 不显示百分比')
+  assert.equal(off.inputFor('finalDefenseTokensLabel'), undefined, '关闭 → 不显示 token 数')
+  assert.equal(off.inputFor('finalDefenseNoteLabel'), undefined, '关闭 → 不显示模板')
   guard.node.props.onClick()
-  assert.deepEqual(harness.setCalls.at(-1), ['finalDefense', true])
+  assert.deepEqual(off.harness.setCalls.at(-1), ['finalDefense', true])
 
-  const models = inputFor('finalDefenseModelsLabel')
-  assert.ok(models, 'finalDefenseModels 输入存在')
+  const s = sectionWith({ finalDefense: true })
+  assert.equal(s.switchFor('finalDefenseLabel').node.props['aria-checked'], true)
+  const models = s.inputFor('finalDefenseModelsLabel')
+  assert.ok(models, '开启后 finalDefenseModels 输入存在')
   assert.equal(models.node.props.value, '*')
   assert.equal(models.node.props.type, 'text')
 
-  const percent = inputFor('finalDefensePercentLabel')
+  const percent = s.inputFor('finalDefensePercentLabel')
   assert.ok(percent, 'finalDefensePercent 输入存在')
   assert.equal(percent.node.props.type, 'number')
   assert.equal(percent.node.props.min, 0)
@@ -295,26 +331,85 @@ test('Section 新字段：最终防线开关 / 模型 / 百分比 / token 数 / 
   percent.node.props.onChange({ currentTarget: { value: '12.5' } })
   // Field 的草稿态由 fakeReact 的 useState 保持；直接调用 onBlur 提交草稿初值 0
   percent.node.props.onBlur()
-  assert.deepEqual(harness.setCalls.at(-1), ['finalDefensePercent', 0])
+  assert.deepEqual(s.harness.setCalls.at(-1), ['finalDefensePercent', 0])
 
-  const tokens = inputFor('finalDefenseTokensLabel')
+  const tokens = s.inputFor('finalDefenseTokensLabel')
   assert.ok(tokens, 'finalDefenseTokens 输入存在')
   assert.equal(tokens.node.props.type, 'number')
   assert.equal(tokens.node.props.min, 0)
 
-  const note = inputFor('finalDefenseNoteLabel')
+  const note = s.inputFor('finalDefenseNoteLabel')
   assert.ok(note, 'finalDefenseNote 模板输入存在')
 
   // 词典中英文都补齐了最终防线文案（缺键会让界面显示 key）
   for (const locale of ['zh', 'en']) {
-    const dict = exports.MESSAGES[locale]
+    const dict = s.loaded.exports.MESSAGES[locale]
     for (const key of ['finalDefenseLabel', 'finalDefenseDesc', 'finalDefenseModelsLabel', 'finalDefenseModelsDesc',
       'finalDefensePercentLabel', 'finalDefensePercentDesc', 'finalDefenseTokensLabel', 'finalDefenseTokensDesc',
       'finalDefenseNoteLabel', 'finalDefenseNoteDesc']) {
       assert.ok(typeof dict[key] === 'string' && dict[key].length > 0, locale + ' 词典缺 ' + key)
     }
   }
-  assert.deepEqual(Object.keys(exports.MESSAGES.zh).sort(), Object.keys(exports.MESSAGES.en).sort())
+  assert.deepEqual(Object.keys(s.loaded.exports.MESSAGES.zh).sort(), Object.keys(s.loaded.exports.MESSAGES.en).sort())
+})
+
+test('Section 条件显示：截断后自动恢复 off 隐藏全部子项，continue 只显示次数上限，recover 才显示压缩门槛', () => {
+  const off = sectionWith({ autoResume: 'off' })
+  assert.equal(off.inputFor('autoResumeMaxLabel'), undefined, 'off → 不显示次数上限')
+  assert.equal(off.inputFor('autoResumeMinTailLabel'), undefined, 'off → 不显示压缩门槛')
+  const cont = sectionWith({ autoResume: 'continue' })
+  assert.ok(cont.inputFor('autoResumeMaxLabel'), 'continue → 显示次数上限')
+  assert.equal(cont.inputFor('autoResumeMinTailLabel'), undefined, 'continue → 不显示只对 recover 有意义的压缩门槛')
+  const rec = sectionWith({ autoResume: 'recover' })
+  assert.ok(rec.inputFor('autoResumeMaxLabel'), 'recover → 显示次数上限')
+  assert.ok(rec.inputFor('autoResumeMinTailLabel'), 'recover → 显示压缩门槛')
+})
+
+test('Section 条件显示：四个功能彼此独立，只显示已开启功能的子项', () => {
+  const s = sectionWith({ warmup: true, contextAware: false, finalDefense: false, autoResume: 'off', guidedCompaction: false })
+  assert.ok(s.found.ids.has('refuse-compaction.warmupModelsLabel'))
+  assert.equal(s.found.ids.has('refuse-compaction.contextAwareModelsLabel'), false)
+  assert.equal(s.found.ids.has('refuse-compaction.finalDefenseModelsLabel'), false)
+  assert.equal(s.found.ids.has('refuse-compaction.autoResumeMaxLabel'), false)
+  assert.equal(s.found.ids.has('refuse-compaction.guidedKeepRoundsLabel'), false)
+  for (const key of ['warmup', 'contextAware', 'finalDefense', 'guidedCompaction']) {
+    const sw = s.switchFor(key + 'Label')
+    assert.ok(sw, '开关仍显示：' + key)
+  }
+})
+
+test('Section：压缩意图注入开关默认关，默认隐藏最近 N 轮参考；开启后才显示（默认 1 轮）', () => {
+  const { exports } = loadClient()
+  const harness = fakeCtx()
+  exports.apply(harness.ctx)
+  let node = harness.settingsSlot.component(harness.settingsSlot.def.inject())
+  let found = collect(node)
+  const switchFor = (key) => found.buttons.find(b => b.node.props['aria-label'] === 'refuse-compaction.' + key)
+  const inputFor = (key) => found.inputs.find(i => i.label === 'refuse-compaction.' + key)
+  const injection = switchFor('guidedCompactionLabel')
+  assert.ok(injection, '「压缩意图注入」开关存在')
+  assert.equal(injection.node.props['aria-checked'], false, '实验功能默认关闭')
+  assert.equal(inputFor('guidedKeepRoundsLabel'), undefined, '关闭时不显示它的子选项（回到 v0.3.1 的设置页功能面）')
+  injection.node.props.onClick()
+  assert.deepEqual(harness.setCalls.at(-1), ['guidedCompaction', true], '开关写回 guidedCompaction=true')
+  // 开启后的设置快照 → 子选项出现
+  harness.form.getSnapshot = () => ({ ...READY, value: { ...READY.value, guidedCompaction: true } })
+  node = harness.settingsSlot.component(harness.settingsSlot.def.inject())
+  found = collect(node)
+  assert.equal(switchFor('guidedCompactionLabel').node.props['aria-checked'], true)
+  const rounds = found.inputs.find(i => i.label === 'refuse-compaction.guidedKeepRoundsLabel')
+  assert.ok(rounds, '开启后显示「自动最近 N 轮参考」')
+  assert.equal(rounds.node.props.type, 'number')
+  assert.equal(String(rounds.node.props.value), '1', '默认 1 轮')
+  assert.equal(rounds.node.props.min, 0)
+  assert.equal(rounds.node.props.max, 20)
+  assert.equal(rounds.node.props.step, 1)
+  for (const locale of ['zh', 'en']) {
+    for (const key of ['guidedCompactionLabel', 'guidedCompactionDesc', 'guidedKeepRoundsLabel', 'guidedKeepRoundsDesc']) {
+      assert.ok(typeof exports.MESSAGES[locale][key] === 'string' && exports.MESSAGES[locale][key].length > 0, locale + ' 词典缺 ' + key)
+    }
+  }
+  assert.ok(exports.MESSAGES.zh.guidedCompactionLabel.includes('压缩意图注入'))
 })
 
 test('Section 加载态 / 不可用态给出提示', () => {
@@ -491,7 +586,7 @@ test('按钮动作：POST 正确路由（compact-now / refuse / quiet×2）', as
   await new Promise(resolve => setTimeout(resolve, 20))
   // vm 沙箱对象的原型来自沙箱 realm，deepStrictEqual 会比对原型身份——用 JSON 比对
   assert.equal(JSON.stringify(posts), JSON.stringify([
-    ['/refuse-compaction/compact-now?sessionId=' + encodeURIComponent('sess 九'), { method: 'POST' }],
+    ['/refuse-compaction/compact-now?sessionId=' + encodeURIComponent('sess 九') + '&turn=3', { method: 'POST' }],
     ['/refuse-compaction/refuse?sessionId=' + encodeURIComponent('sess 九'), { method: 'POST' }],
     ['/refuse-compaction/quiet?sessionId=' + encodeURIComponent('sess 九') + '&mode=temporary&turn=3', { method: 'POST' }],
     ['/refuse-compaction/quiet?sessionId=' + encodeURIComponent('sess 九') + '&mode=forbid', { method: 'POST' }],
@@ -727,3 +822,260 @@ test('barText：自动恢复三形态（resumed/recovered/exhausted）不复述�
   const exhausted = barText({ phase: 'exhausted', event: { kind: 'resume', attempt: 2, max: 2 }, occupancy: 0.7 }, t)
   assert.match(exhausted, /已达上限（2\/2）/)
 })
+
+
+/* -------------------------------------------------------------------------- */
+/* 可引导压缩（guided compaction）：接管输入框 + 取消恢复                          */
+/* -------------------------------------------------------------------------- */
+
+/** 递归找一个创建元素节点（fake React 树）。 */
+function findNode(node, predicate) {
+  if (node === null || node === undefined || typeof node !== 'object') return undefined
+  if (Array.isArray(node)) {
+    for (const child of node) {
+      const hit = findNode(child, predicate)
+      if (hit !== undefined) return hit
+    }
+    return undefined
+  }
+  if (predicate(node)) return node
+  if (node.children !== undefined) return findNode(node.children, predicate)
+  return undefined
+}
+
+test('可引导压缩：apply 注册 conversation.composer chain，selector 只认本插件的 pendingInteraction', () => {
+  const loaded = loadClient()
+  const harness = fakeCtx()
+  loaded.exports.apply(harness.ctx)
+  assert.ok(harness.composerSlot, '应注册 conversation.composer chain')
+  assert.equal(harness.composerSlot.def.name, 'conversation.composer')
+  assert.equal(typeof harness.composerSlot.def.select, 'function')
+  assert.ok(harness.composerSlot.def.priority <= -100, '接管优先级应压过内置/只读 composer')
+  assert.equal(harness.composerSlot.component, loaded.exports.GuidedComposer)
+  assert.equal(harness.composerSlot.def.select({ sessionId: 's1', pendingInteraction: undefined }), null)
+  assert.equal(harness.composerSlot.def.select({ sessionId: 's1', pendingInteraction: { kind: 'other' } }), null)
+  const req = { key: 'k', kind: 'refuse-compaction:guide', sessionId: 's1' }
+  assert.equal(harness.composerSlot.def.select({ sessionId: 's1', pendingInteraction: req }), req)
+  assert.ok(harness.slotInjects.includes('conversation.composer'))
+})
+
+test('可引导压缩：guide 相位提示条显示指定文案且只保留「取消」按钮', () => {
+  const dict = loadClient().exports.MESSAGES.zh
+  assert.equal(dict.barGuide, '在对话框里输入你的保留意图以影响压缩的重点，也支持引用文本；按下发送键即开始压缩')
+  const { barText } = loadClient().exports
+  assert.equal(barText({ phase: 'guide', guide: { active: true }, event: { why: 'manual-ask' }, occupancy: 0.9 }, t), dict.barGuide, '引导文案不拼占用率')
+  assert.equal(barText({ phase: 'guide', guide: { active: true, committing: true } }, t), dict.barGuideBusy)
+  const guideState = { phase: 'guide', eventTurn: 3, event: { why: 'manual-ask', turn: 3 }, guide: { enabled: true, active: true, turn: 3, committing: false }, occupancy: 0.6 }
+  const node = loadClient({ initialStates: [guideState, ''] }).exports.RefusePromptBar({ t, sessionId: 's1', turn: { turn: 3, status: 'closed', steps: [] } })
+  const c = collect(node)
+  assert.deepEqual(c.buttons.map(b => b.label), ['取消'], '引导态只提供一个取消按钮')
+  assert.match(c.texts, /在对话框里输入你的保留意图以影响压缩的重点，也支持引用文本；按下发送键即开始压缩/)
+  assert.doesNotMatch(c.texts, /已拦截自动压缩|占用|立即压缩/)
+  const committing = loadClient({ initialStates: [{ ...guideState, guide: { enabled: true, active: true, turn: 3, committing: true } }, ''] }).exports.RefusePromptBar({ t, sessionId: 's1', turn: { turn: 3, status: 'closed', steps: [] } })
+  assert.deepEqual(collect(committing).buttons.map(b => b.label), [], '提交压缩中不再给按钮')
+  assert.match(collect(committing).texts, /正在按你的保留意图压缩/)
+})
+
+test('可引导压缩：点「立即压缩」→ POST guide/begin + 发布 pending interaction，乐观切 guide', async () => {
+  const loaded = loadClient({ initialStates: [{ phase: 'ask', eventTurn: 3, event: { why: 'manual-ask', turn: 3 }, occupancy: 0.6, guide: { enabled: true, active: false, turn: null, committing: false, intentPending: false } }, ''], captureSetters: true })
+  const harness = fakeCtx()
+  loaded.exports.apply(harness.ctx)
+  const posts = []
+  loaded.sandbox.fetch = async (url, opts) => {
+    posts.push([url, opts])
+    return { ok: true, json: async () => ({ ok: true, guide: { active: true, turn: 3 } }) }
+  }
+  const node = loaded.exports.RefusePromptBar({ t, sessionId: 's 九', turn: { turn: 3, status: 'closed', steps: [] } })
+  const { buttons } = collect(node)
+  assert.deepEqual(buttons.map(b => b.label), ['立即压缩', '拒绝压缩', '三回合内不再询问', '不再询问'])
+  buttons.find(b => b.label === '立即压缩').node.props.onClick()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(posts.length, 1)
+  assert.equal(posts[0][0], '/refuse-compaction/guide/begin?sessionId=' + encodeURIComponent('s 九') + '&turn=3')
+  assert.equal(JSON.stringify(posts[0][1]), JSON.stringify({ method: 'POST' }))
+  assert.equal(harness.pendingInteractions.size, 1)
+  const interaction = [...harness.pendingInteractions.values()][0]
+  assert.equal(interaction.kind, 'refuse-compaction:guide')
+  assert.equal(interaction.sessionId, 's 九')
+  const updater = loaded.setters[0].calls.at(-1)
+  const next = updater({ phase: 'ask', event: { why: 'manual-ask' }, occupancy: 0.6 })
+  assert.equal(next.phase, 'guide')
+  assert.equal(next.guide.active, true)
+})
+
+test('压缩意图注入关闭：点「立即压缩」直接 POST compact-now（不接管输入框、不进入 guide），乐观翻 compacted', async () => {
+  const loaded = loadClient({ initialStates: [{ phase: 'ask', eventTurn: 3, event: { why: 'manual-ask', turn: 3 }, occupancy: 0.6, guide: { enabled: false, active: false, turn: null, committing: false, intentPending: false } }, ''], captureSetters: true })
+  const harness = fakeCtx()
+  loaded.exports.apply(harness.ctx)
+  const posts = []
+  loaded.sandbox.fetch = async (url, opts) => {
+    posts.push([url, opts])
+    return { ok: true, json: async () => ({ ok: true, turn: 3 }) }
+  }
+  const node = loaded.exports.RefusePromptBar({ t, sessionId: 's 九', turn: { turn: 3, status: 'closed', steps: [] } })
+  const { buttons } = collect(node)
+  buttons.find(b => b.label === '立即压缩').node.props.onClick()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(posts.length, 1)
+  assert.equal(posts[0][0], '/refuse-compaction/compact-now?sessionId=' + encodeURIComponent('s 九') + '&turn=3', '关闭实验 → 「立即压缩」= 直接手动压缩（与 /compact 同语义）')
+  assert.equal(JSON.stringify(posts[0][1]), JSON.stringify({ method: 'POST' }))
+  assert.equal(harness.pendingInteractions.size, 0, '不发布输入框接管')
+  const updater = loaded.setters[0].calls.at(-1)
+  const next = updater({ phase: 'ask', event: { why: 'manual-ask' }, occupancy: 0.6, guide: { enabled: false, active: false } })
+  assert.equal(next.phase, 'compacted', '直接压缩 → 乐观翻成 compacted（没有 guide 相位）')
+  assert.notEqual(next.guide && next.guide.active, true, '不会进入引导态')
+})
+
+test('可引导压缩：guide 态点「取消」→ POST guide/cancel + 撤回 pending interaction', async () => {
+  const loaded = loadClient({ initialStates: [{ phase: 'guide', eventTurn: 3, event: { why: 'manual-ask', turn: 3 }, guide: { enabled: true, active: true, turn: 3 }, occupancy: 0.6 }, ''], captureSetters: true })
+  const harness = fakeCtx()
+  loaded.exports.apply(harness.ctx)
+  assert.equal(loaded.exports.ensureGuideInteraction('s1'), true)
+  assert.equal(harness.pendingInteractions.size, 1)
+  const posts = []
+  loaded.sandbox.fetch = async (url, opts) => {
+    posts.push([url, opts])
+    return { ok: true, json: async () => ({ ok: true, cancelled: true }) }
+  }
+  const node = loaded.exports.RefusePromptBar({ t, sessionId: 's1', turn: { turn: 3, status: 'closed', steps: [] } })
+  const { buttons } = collect(node)
+  assert.deepEqual(buttons.map(b => b.label), ['取消'])
+  buttons[0].node.props.onClick()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(posts.length, 1)
+  assert.equal(posts[0][0], '/refuse-compaction/guide/cancel?sessionId=s1')
+  assert.equal(harness.pendingInteractions.size, 0, '取消后撤下接管（默认输入框回来）')
+})
+
+test('可引导压缩：GuidedComposer 绑定原生草稿（含引用文本），Enter 提交 intent，成功后清草稿并撤下接管', async () => {
+  const loaded = loadClient({ captureSetters: true })
+  const harness = fakeCtx()
+  loaded.exports.apply(harness.ctx)
+  assert.equal(loaded.exports.ensureGuideInteraction('s1'), true)
+  const interaction = [...harness.pendingInteractions.values()][0]
+  let draft = '> 引用的一段原文\n\n重点保留接口签名与 TODO'
+  const actions = { setDraft(next) { draft = next } }
+  const props = { t, matched: interaction, inputActions: actions, useInput: (sel) => sel({ draft }) }
+  const comp = loaded.exports.GuidedComposer(props)
+  const ta = findNode(comp, n => n.tag === 'textarea')
+  assert.ok(ta, '应渲染 textarea')
+  assert.equal(ta.props.value, draft, '引用文本以 Markdown 引用块进入同一份草稿')
+  assert.equal(ta.props['aria-label'], t('guidePlaceholder'))
+  assert.ok(findNode(comp, n => n.tag === 'button' && n.children.includes(t('guideSend'))), '应有发送按钮')
+  const post = []
+  loaded.sandbox.fetch = async (url, opts) => {
+    post.push({ url, opts })
+    return { ok: true, json: async () => ({ ok: true, turn: 3 }) }
+  }
+  let prevented = 0
+  ta.props.onKeyDown({ key: 'Enter', shiftKey: true, preventDefault() { prevented += 1 } })
+  assert.equal(post.length, 0, 'Shift+Enter 只换行')
+  ta.props.onCompositionStart()
+  ta.props.onKeyDown({ key: 'Enter', shiftKey: false, preventDefault() { prevented += 1 } })
+  assert.equal(post.length, 0, '输入法合成期间 Enter 不提交')
+  ta.props.onCompositionEnd()
+  ta.props.onKeyDown({ key: 'Enter', shiftKey: false, preventDefault() { prevented += 1 } })
+  assert.equal(prevented, 1, 'Enter 提交并阻止换行')
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(post.length, 1)
+  assert.equal(post[0].url, '/refuse-compaction/guide/commit?sessionId=s1')
+  const payload = JSON.parse(post[0].opts.body)
+  assert.equal(payload.intent, '> 引用的一段原文\n\n重点保留接口签名与 TODO', '引用文本随意图一起提交')
+  assert.equal(post[0].opts.headers['Content-Type'], 'application/json')
+  assert.equal(draft, '', '成功后清空草稿')
+  assert.equal(harness.pendingInteractions.size, 0, '撤下 pending interaction（默认输入框回来）')
+})
+
+test('可引导压缩：GuidedComposer 编辑写回原生 draft；按发送键立刻交还控制权（不等压缩完成）；非 2xx 尝试取消引导态；空意图也能提交', async () => {
+  const loaded = loadClient()
+  const harness = fakeCtx()
+  loaded.exports.apply(harness.ctx)
+  loaded.exports.ensureGuideInteraction('s1')
+  const interaction = [...harness.pendingInteractions.values()][0]
+  let draft = '保留这个'
+  const writes = []
+  const actions = { setDraft(next) { writes.push(next); draft = next } }
+  const calls = []
+  let resolveCommit
+  loaded.sandbox.fetch = (url, opts) => {
+    calls.push([url, opts])
+    if (url.includes('guide/commit')) {
+      return new Promise(resolve => { resolveCommit = resolve })
+    }
+    return Promise.resolve({ ok: true, json: async () => ({ ok: true }) })
+  }
+  const comp = loaded.exports.GuidedComposer({ t, matched: interaction, inputActions: actions, useInput: (sel) => sel({ draft }) })
+  const ta = findNode(comp, n => n.tag === 'textarea')
+  ta.props.onChange({ currentTarget: { value: '保留这个，删掉旧实验' } })
+  assert.equal(draft, '保留这个，删掉旧实验', '编辑写回原生 InputActions.setDraft')
+  assert.deepEqual(writes, ['保留这个，删掉旧实验'])
+  const sendBtn = findNode(comp, n => n.tag === 'button')
+  sendBtn.props.onClick()
+  // 不等响应：控制权已经交还（草稿清空、接管撤下、commit 请求已发）
+  assert.equal(draft, '', '按下发送键立刻清空草稿')
+  assert.equal(harness.pendingInteractions.size, 0, '按下发送键立刻撤下接管（默认输入框回来）')
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0][0], '/refuse-compaction/guide/commit?sessionId=s1')
+  assert.deepEqual(JSON.parse(calls[0][1].body), { intent: '保留这个，删掉旧实验' })
+  // 重复点击 / 重复 Enter 不再发第二次请求（同一接管只提交一次）
+  sendBtn.props.onClick()
+  ta.props.onKeyDown({ key: 'Enter', shiftKey: false, preventDefault() {} })
+  assert.equal(calls.length, 1, '同一接管只提交一次')
+  // 模拟非 2xx（请求层失败）→ 客户端尝试 guide/cancel 结束服务端引导态，让提示条回到可重新操作的原样
+  resolveCommit({ ok: false })
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(calls.length, 2)
+  assert.equal(calls[1][0], '/refuse-compaction/guide/cancel?sessionId=s1')
+  // 空意图也能发送（按下发送键即开始压缩，默认提示词仍生效）
+  let sentIntent = undefined
+  loaded.exports.ensureGuideInteraction('s1')
+  const interaction2 = [...harness.pendingInteractions.values()][0]
+  loaded.sandbox.fetch = async (url, opts) => {
+    sentIntent = JSON.parse(opts.body).intent
+    return { ok: true, json: async () => ({ ok: true, turn: 3 }) }
+  }
+  const empty = loaded.exports.GuidedComposer({ t, matched: interaction2, inputActions: { setDraft() {} }, useInput: (sel) => sel({ draft: '' }) })
+  findNode(empty, n => n.tag === 'button').props.onClick()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(sentIntent, '')
+})
+
+test('可引导压缩：轮询同步守卫——仅 enabled 的 active 才接管；committing / 已交还 / 实验关闭都不接管', () => {
+  const loaded = loadClient()
+  const harness = fakeCtx()
+  loaded.exports.apply(harness.ctx)
+  const { applyGuideFromState, ensureGuideInteraction, dropGuideInteraction, releaseGuide, guideRuntime } = loaded.exports
+  assert.equal(ensureGuideInteraction('s1'), true)
+  assert.equal(harness.pendingInteractions.size, 1)
+  // 正常引导态（实验开启）：保持接管
+  applyGuideFromState({ guide: { enabled: true, active: true, committing: false } }, 's1')
+  assert.equal(harness.pendingInteractions.size, 1)
+  // 正在提交压缩：撤下接管（客户端已交还输入框）
+  applyGuideFromState({ guide: { enabled: true, active: true, committing: true } }, 's1')
+  assert.equal(harness.pendingInteractions.size, 0, 'committing 期间不再接管')
+  // 提交前本地释放（released=true）：即使旧轮询返回 active 且非 committing 也不重新接管
+  ensureGuideInteraction('s1')
+  releaseGuide('s1')
+  dropGuideInteraction('s1')
+  assert.equal(harness.pendingInteractions.size, 0)
+  applyGuideFromState({ guide: { enabled: true, active: true, committing: false } }, 's1')
+  assert.equal(harness.pendingInteractions.size, 0, 'released 标记挡住旧轮询竞态')
+  // 服务端确认 guide 结束：清 released，下一次引导可正常接管
+  applyGuideFromState({ guide: { enabled: true, active: false } }, 's1')
+  assert.equal(guideRuntime.released.s1, undefined)
+  applyGuideFromState({ guide: { enabled: true, active: true, committing: false } }, 's1')
+  assert.equal(harness.pendingInteractions.size, 1)
+  // 实验关闭（enabled=false）：即便 active=true 也不能接管，已有接管要撤下
+  applyGuideFromState({ guide: { enabled: false, active: true, committing: false } }, 's1')
+  assert.equal(harness.pendingInteractions.size, 0, 'enabled=false → 不接管')
+  // 旧宿主（没有 enabled 字段）同样按关闭处理：默认关，绝不接管
+  ensureGuideInteraction('s1')
+  applyGuideFromState({ guide: { active: true, committing: false } }, 's1')
+  assert.equal(harness.pendingInteractions.size, 0, '缺 enabled 字段 → 按关闭处理')
+  // 无 data / 无 guide 字段 → 不动
+  ensureGuideInteraction('s1')
+  applyGuideFromState(null, 's1')
+  applyGuideFromState({}, 's1')
+  assert.equal(harness.pendingInteractions.size, 1)
+})
+

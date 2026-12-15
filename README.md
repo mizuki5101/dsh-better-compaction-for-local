@@ -1,8 +1,13 @@
-# dsh-refuse-compaction
+# dsh-better-compaction-for-local
 
 **拒绝压缩**：拦截 dsh **自动**触发的上下文压缩，手动 `/compact` 结构性不受影响。
 四个档位 + 与 dsh-exa-distill（同一作者的另一个 dsh 插件：检索结果的精简落盘；
 未安装时联动静默不生效，两插件各自完整可用）的"精简结果替换前不压缩"联动。
+v0.4.0 起还带**压缩意图注入**（实验功能，默认关闭）：开启后每次压缩自动附上本次被压缩区间里
+最近 1 轮对话原文，并在点「立即压缩」后接管输入框，让你写下取舍意图并作为额外压缩提示词追加；
+关闭时由 DSH 原生压缩行为接管（摘要零注入、「立即压缩」直接手动压缩，不接管输入框）。
+
+> **更名（v0.4.1）**：`dsh-refuse-compaction` → **`dsh-better-compaction-for-local`**。功能不变、包内设置 id / 路由 / trace 文件仍叫 `refuse-compaction`（保留已保存的设置）。npm 旧包仍在但不再更新，GitHub 旧仓库地址自动跳转。
 
 ![占用仪表](screenshots/gauge.png)
 
@@ -59,7 +64,7 @@ decide()（绝不抛错，异常一律放行）：
 | --- | --- |
 | **关闭**（默认） | 无任何效果 |
 | **临时拒绝** | 拦接下来 **3 个回合**内自动触发的压缩；上下文占用率 **≥90%** 时该会话自动切为手动拒绝。窗口按会话武装（首个 pre-step 或首次决策时起算，含当回合）；**过期后该会话自动切回"手动拒绝"**（会话级覆盖；设置页档位值不变——v0.2.5 起语义）。会话级临时窗每个会话只消费一次 |
-| **手动拒绝** | 每回合首次自动压缩尝试 → 拦截 + 对话流提示条询问（四键）：**[立即压缩]**（调公开手动 API `compactNow`；忙碌/失败回落"批准下一检查点"，见下方批准语义）/**[拒绝压缩]**（本回合不放行，翻灰态）/**[三回合内不再询问]**（写会话级临时窗）/**[不再询问]**（写会话级禁止）。同回合重试静默拦并计数（条上显示"本回合已拦 N 次"），回合切换自动重新询问 |
+| **手动拒绝** | 每回合首次自动压缩尝试 → 拦截 + 对话流提示条询问（四键）：**[立即压缩]**（默认关 = 直接手动压缩，与 `/compact` 同语义；开启「压缩意图注入」后进入引导态：接管输入框收集保留意图，按发送键才真正调 `compactNow`，见「压缩意图注入」；忙碌/失败回落"批准下一检查点"，见下方批准语义）/**[拒绝压缩]**（本回合不放行，翻灰态）/**[三回合内不再询问]**（写会话级临时窗）/**[不再询问]**（写会话级禁止）。同回合重试静默拦并计数（条上显示"本回合已拦 N 次"），回合切换自动重新询问 |
 | **禁止** | 驳回所有自动压缩（含溢出恢复），只放行手动压缩——后果是当轮可能报"上下文超限"错误、需手动 /compact，这是该档的诚实语义。`spareOverflow` 开启后放行溢出恢复兜底 |
 
 ![手动档询问条](screenshots/ask-bar.png)
@@ -99,15 +104,20 @@ decide()（绝不抛错，异常一律放行）：
 （客户端 `TurnMaxTokensItem` 注释原文 *persistent, turn-positioned*），插件撤回不了；
 本插件只在提示条上加一条「已自动恢复 N/M」的状态。
 
+**为什么是 `pre-step` 里压缩**：`turn/end` 之后 turn 已关闭，
+`compactRegion` 的 `owner='current-turn'` 要求 `openTurn !== null`；所以压缩只能落在
+下一轮 pre-step。这也是该监听器改成 `async` 的唯一原因（引擎自己的 pre-step 同样
+`await` 摘要）。
+
 ## 输出预算守门（v0.2.16）
 
-压缩点是「窗口 − 单次输出上限」和「窗口 × 触发比例」里**更小**的那个：后台的
-`dsh-compaction-policy` 用 `min(W×triggerRatio, W−O−headroom)` 计算，`O` 就是模型页
-那个 `maxTokens`。本地小窗口模型上 `W−O` 通常更小，所以压缩点落在 46% 附近而不是
-75% —— 这是把输出空间提前留出来了，不是配置错误。
+压缩点其实等于「窗口 − 输出预留」：`min(W×0.75, W−O−headroom)` 里的 `W−O`
+永远更小（你的机器上 `W−O = 28,672`，`W×0.75 = 46,080`，后者被 min 掉）。
+所以只要压缩正常工作，prompt 永远到不了溢出边界；**只有压缩被拦住或失败时**，
+prompt 才会越过 28,672，接着下一次请求就会被 provider 报
+`CONTEXT_WINDOW_EXCEEDED`。
 
-也因此，只要压缩正常工作，prompt 永远到不了溢出边界；**只有压缩被拦住或失败时**，
-它才会越过去，接着那次请求就会被服务端直接拒绝。守门只在那一刻接管：
+守门只在那一刻接管，而且要求两个条件同时成立：
 
 ```
 outputGuard === 'auto'                // 独立开关（默认开）
@@ -122,15 +132,14 @@ if budget < 1024      → 放弃（写不出东西），交给溢出恢复
 只是禁止档最容易复现「越线却没被压」这个前提。
 
 **为什么门要开在压缩点之后**：`agent/request` 改 `maxTokens` 会被写进
-`request/header`（`headerEquals` 用 `callConfigEquals` 比较它），而
-dsh-compaction-policy 的压缩点按最新 header 的 `O` 计价。若在压缩点之前就压预算，
-压缩点会跟着后移，形成「越压越不压」的正反馈。限定在越线之后，正常回合完全不碰；
-压缩一旦成功，header 回到配置值，压缩点自行复原。代价是越线后压缩点最多被推后
-一次 `4096`，之后按 4k 一阶跟随。
+`request/header`（`headerEquals` 比较它），而 compaction-policy 的压缩点按最新
+header 的 `O` 计价。若在压缩点之前就压预算，压缩点会跟着后移，形成「越压越不压」
+的正反馈。限定在越线之后，正常回合完全不碰；压缩一旦成功，header 回到配置值，
+压缩点自行复原。代价是越线后压缩点最多被推后一次 `4096`，之后按 4k 一阶跟随。
 
 仪表会提前告知：「上下文余量已贴近输出上限，将自动压低允许的上限值 · 32,768 → 26,336」。
-仪表的出现阈值（`compactionPoint × (1 − revealAhead)`）早于守门触发点，所以这句提醒
-不会晚于仪表出现。
+仪表的出现阈值（`compactionPoint × (1 − revealAhead)`，默认 22,938）早于守门触发点
+（28,672），所以这句提醒不会晚于仪表出现。
 
 ## 与 dsh-exa-distill 联动（"精简结果替换前不压缩"）
 
@@ -164,13 +173,13 @@ dsh-compaction-policy 的压缩点按最新 header 的 `O` 计价。若在压缩
 dsh 桌面 profile 的插件加载是"**三件套 + bundle patch**"，缺一不可：
 `node_modules` 包内容、profile `package.json` 的依赖行、`dsh.profile.bundles` 数组。
 
-以 0.2.10 为例（Release 页可下载 `dsh-refuse-compaction-0.2.10.tgz`，或自行 `pnpm pack`）：
+以 0.4.1 为例（Release 页可下载 `dsh-better-compaction-for-local-0.4.1.tgz`，或自行 `pnpm pack`）：
 
 ```bash
 # ① 包内容解压到 profile 的 node_modules
-mkdir -p ~/.dsh/profiles/desktop/node_modules/dsh-refuse-compaction
-tar -xzf dsh-refuse-compaction-0.2.10.tgz \
-  -C ~/.dsh/profiles/desktop/node_modules/dsh-refuse-compaction --strip-components=1
+mkdir -p ~/.dsh/profiles/desktop/node_modules/dsh-better-compaction-for-local
+tar -xzf dsh-better-compaction-for-local-0.4.1.tgz \
+  -C ~/.dsh/profiles/desktop/node_modules/dsh-better-compaction-for-local --strip-components=1
 ```
 
 ② 编辑 `~/.dsh/profiles/desktop/package.json`，`dependencies` 加一行
@@ -178,7 +187,7 @@ tar -xzf dsh-refuse-compaction-0.2.10.tgz \
 
 ```json
 "dependencies": {
-  "dsh-refuse-compaction": "file:dsh-refuse-compaction-0.2.10.tgz"
+  "dsh-better-compaction-for-local": "file:dsh-better-compaction-for-local-0.4.1.tgz"
 }
 ```
 
@@ -188,7 +197,7 @@ tar -xzf dsh-refuse-compaction-0.2.10.tgz \
 "dsh": {
   "profile": {
     "bundles": [
-      "dsh-refuse-compaction"
+      "dsh-better-compaction-for-local"
     ]
   }
 }
@@ -199,10 +208,12 @@ tar -xzf dsh-refuse-compaction-0.2.10.tgz \
 
 ```yaml
 - id: refuse-compaction
-  name: dsh-refuse-compaction
+  name: dsh-better-compaction-for-local
 ```
 
 然后**重启 dsh**。设置侧边栏 →「**拒绝压缩**」区块。
+
+> 包名改为 `dsh-better-compaction-for-local`，但插件 id 仍是 `refuse-compaction`（profile 里 `- id: refuse-compaction` 的旧配置可原样保留，设置不会丢）。从旧包升级：把上面 recipe 里的包名 / 文件名换成新名字即可。
 
 ## 配置
 
@@ -210,11 +221,13 @@ tar -xzf dsh-refuse-compaction-0.2.10.tgz \
 | --- | --- | --- |
 | `tier` | `off` | 档位：`off` / `temporary` / `manual` / `forbid`（volatile，改档即生效并清会话覆盖） |
 | `spareOverflow` | `false` | true =「禁止」档也放行溢出恢复（provider 已确认超限时的兜底压缩） |
-| `promptBar` | `true` | 对话内提示条：拦截发生时在该回合尾部显示档位/原因/占用率；manual 档带四键询问条（立即压缩/拒绝压缩/三回合内不再询问/不再询问） |
-| `revealAhead` | `0.2` | F1 占用仪表提前量：距压缩点不足这个比例时在对话流尾部亮出环形仪表 + 四档快切；未达阈值不展示 |
+| `promptBar` | `true` | 对话内提示条：拦截发生时在该回合尾部显示档位/原因/占用率；manual 档带 [本回合放行][立即压缩] 按钮 |
+| `guidedCompaction` | `false` | **压缩意图注入（实验功能，默认关闭）**：开启后向摘要请求追加内部提示块（用户取舍意图 + 自动最近 N 轮参考），并让「立即压缩」先接管输入框；关闭时由 DSH 原生压缩行为接管——不注入、不接管，点「立即压缩」直接手动压缩（与 `/compact` 同语义） |
+| `guidedKeepRounds` | `1` | 压缩意图注入开启时自动附加的「最近 N 轮参考」：**只从本次真正会被压进摘要的区间里取**最近 N 轮对话原文（默认 1 轮；0 = 不附加自动参考） |
+| `revealAhead` | `0.2` | F1 占用仪表提前量：距压缩点不足这个比例时在对话流尾部亮出"百分比（token 数）"环形仪表 + 四档快切；未达阈值不展示 |
 | `autoResume` | `off` | 截断自动恢复：回合以「输出 token 上限」结束时自动代发「继续」。`off` / `continue`（只继续）/ `recover`（先压缩被截断轮之前的历史再继续）。**与四档解耦** |
 | `autoResumeMax` | `2` | 连续自动恢复上限；用户自己发消息即重置计数 |
-| `autoResumeMinTail` | `8192` | `recover` 档的压缩门槛：剩余输出空间不足时先压缩，否则只继续 |
+| `autoResumeMinTail` | `8192` | `recover` 档的压缩门槛：剩余输出空间（窗口 − 已用 − 本请求预留输出上限）低于它才压缩，否则只继续 |
 | `outputGuard` | `auto` | 输出预算守门：历史越过压缩点却没被压（被拒/失败）时，把本次请求的 `maxTokens` 压到「窗口 − 已用 − 4096」，避免 provider 直接报超限；**仅在档位非「关闭」时生效**；`off` 关闭 |
 | `warmup` | `false` | 压缩后无感预热（实验）：压缩完成后向模型发一次 maxTokens=1 的 prefill 重读新上下文；新请求在引擎外排队等待预热结束，用户无感。**仅对 `warmupModels` 命中的路由生效** |
 | `warmupModels` | `*` | 预热生效模型：`provider` 或 `provider/model`，逗号/空格分隔，大小写不敏感子串匹配；`*` 或留空 = 全部模型。例：`basalt/qwen4-basalt-2`。手动 `/warmup` 自检不受此门控 |
@@ -228,17 +241,16 @@ tar -xzf dsh-refuse-compaction-0.2.10.tgz \
 | `finalDefenseTokens` | `0` | 最终防线的剩余 token 数阈值；0 = 不用此项。与百分比同时填写时取折算后**更小**的阈值（更靠近上下文上限） |
 | `finalDefenseNote` | 见源码 | 最终防线插入的自定义消息模板；占位符 `{remaining}`（当前剩余 token）`{used}` `{window}` `{threshold}`（本次生效阈值）`{percent}`（剩余百分比）`{route}` |
 
-**F1 占用仪表**：上下文距压缩点不足 `revealAhead` 时，对话流最后回合尾部出现仪表条
-——环形进度（复用 ContextMeter 视觉语言）+ 主文本 `X%（已用 / 压缩点）`（X% =
-已用/压缩点，越过钳 100%；总窗口占比看 dsh 自带的上下文仪表，这里不重复强调）+
-第二行 `距压缩点 N tokens`（越过压缩点后钳 0）+ 档位快切。快切高亮 = **会话生效档**
-（quiet 写的会话覆盖即时反映；覆盖生效时生效档按钮虚线边框 + 悬停说明，点击任意
-档位 = 写全局档并清本会话覆盖）。压缩点按 **F2 联动**自动读取 **dsh-compaction-policy
-的活配置**（见下方致谢节）：从 loader 入口树递归找到该插件行，取值优先
-`fiber.effectiveConfig` → `fiber.config` → `entry.options.config`，归一化
-（与其 normalizePolicy/缺省对齐）后按同款公式
-`floor(min(W×triggerRatio, W−O−headroomTokens))` 算生效压缩点，路由不命中/禁用/
-未装 → 回退内置 0.8。**对 dsh-compaction-policy 零改动、零桥**。仪表只在
+**设置页条件显示（v0.4.1）**：功能关闭时隐藏它的子设置项——`warmup=false` 隐藏 `warmupModels`；`contextAware=false` 隐藏 `contextAwareModels` / `contextAwareTool` / `contextAwareNote`；`finalDefense=false` 隐藏 `finalDefenseModels` / `finalDefensePercent` / `finalDefenseTokens` / `finalDefenseNote`；`autoResume=off` 隐藏 `autoResumeMax` / `autoResumeMinTail`（`continue` 只显示 `autoResumeMax`，`recover` 两个都显示）；`guidedCompaction=false` 隐藏 `guidedKeepRounds`。只影响是否显示，不会清除已保存的值，重新打开后原值还在。
+
+**F1 占用仪表（v0.2.0）**：上下文距压缩点不足 `revealAhead` 时，对话流最后回合尾部
+出现仪表条——环形进度（复用 ContextMeter 视觉语言）+ `占用%（已用 / 窗口 tokens）+
+距压缩点 N tokens` + 档位快切按钮（写设置表单的全局档）。压缩点按 **F2 联动（v0.2.1
+重构）**自动读取 **dsh-compaction-policy 的活配置**：直接从 loader 入口树
+（`ctx.loader.store` 的 entry.options.config，设置页改动也会写回此处）按行名
+`dsh-compaction-policy` 找到该插件的行配置，归一化（与其 normalizePolicy/缺省对齐）
+后按同款公式 `floor(min(W×triggerRatio, W−O−headroomTokens))` 算生效压缩点，路由
+不命中/禁用/未装 → 回退内置 0.8。**对 compaction-policy 零改动、零桥**。仪表只在
 "活尾回合"展示并轮询，老回合尾巴静默。
 
 ### 上下文感知（v0.3.0，实验）
@@ -268,6 +280,29 @@ tar -xzf dsh-refuse-compaction-0.2.10.tgz \
 - **异常安全**：评估 / 测量 / 投递失败只落 `final-defense-error` trace，不影响主流程；`steer` 失败不置 fired，之后可重试。最终防线提醒不算用户插话：不重置自动恢复计数，也不取消待触发的预热。
 - **状态上报**：`state.json` 的 `finalDefense` 字段包含 `enabled` / `models` / `percent` / `tokens` / `threshold` / `fired` / `pending`。
 
+### 压缩意图注入（实验功能；v0.3.2–v0.3.4 名为「可引导压缩」，v0.4.0 起默认关闭）
+
+压缩前给摘要器一份「重要性优先级」，把意外丢失变成有意取舍。整套能力由 `guidedCompaction` 门控，**默认关闭**：
+
+- **总开关（v0.4.0 实验化）**：`guidedCompaction` 默认 `false`。**关闭时功能面回到 v0.3.1**：摘要请求零注入（`buildGuideBlock` 不产生任何内容，`guide-summary-inject` 不记录）；`guide/begin` / `guide/commit` 被拒（`{ ok:false, disabled:true }`）且不压缩；`state.json.guide.enabled = false`，残留的引导态 / 待消费意图被清掉；`RefusePromptBar` 的「立即压缩」直接 `POST compact-now` → `engine.compactNow`（与 `/compact` 同一手动压缩入口），不发布 pending interaction、不接管输入框；设置页只剩总开关，`guidedKeepRounds` 子项隐藏。四档拦截、提示条、自动恢复、预热、上下文感知、最终防线等 v0.3.1 已有功能不受影响。开启后恢复以下全部行为。
+- **最近 N 轮参考只取被压区间（v0.4.0 修正）**：自动参考不再读 `session.surface`（那里含 DSH 原样保留的尾巴，重复引用过尾部），而是读本次摘要请求的 `input.messages`——即 system + 本次被 shadow 区间派生的消息。按角色边界分轮：一条真实用户消息（`role=user` 且 `source.kind` 为 `user` 或缺省）开始一回合，到输入末尾或下一条真实用户消息为止；真实 `user/message` 事件没有 `data.turn`，旧实现按 turn 分组会丢掉用户消息，现在不会。只取用户文字、助手文字与工具调用名；跳过 reasoning、工具结果正文，以及 runtime-context / skill-catalog / time-context / compact-checkpoint / agent-instructions 等宿主注入；总长仍上限 8000 字符（保留尾部并标注省略）。被压区间里没有真实用户消息时就不附加自动参考（不凭空猜）。`guidedKeepRounds: 0` 关闭自动参考。
+- **自动策略（开关开启时，默认保留最近 1 轮）**：所有走引擎摘要的压缩（自动压力 / 模型切换 / 溢出恢复 / 手动 `compactNow` / 自动恢复的旁路摘要）都在原摘要请求的默认压缩指令之前追加一条只读优先级提示块（内容即上一条的「本次被压区间最近 N 轮参考」，用户意图另见下一条）；要求摘要器保留其中的事实、决定、用户纠正、路径、命令、错误串、标识符、数值与下一步。`guidedKeepRounds: 0` 关闭自动参考。
+- **手动优先级说明**：点提示条的「立即压缩」**不再立刻压缩**，而是进入引导态：
+  - 提示条文案变为「在对话框里输入你的保留意图以影响压缩的重点，也支持引用文本；按下发送键即开始压缩」，按钮只剩「取消」；按「取消」退出接管，提示条恢复成原来那条（含原按钮），不触发压缩。
+  - 插件通过 `conversation.composer` chain 接管本会话输入框（向 `ctx.uiSession` 发布一条 pending interaction），显示一个绑定原生草稿的输入框；在消息上「引用」的文字会以 Markdown 引用块进入同一份草稿，可继续编辑。
+  - 按 Enter（Shift+Enter 换行）或点「开始压缩」→ **立刻交还控制权**（v0.3.3）：清空草稿、撤下接管、默认输入框回来，不等压缩完成；提示条转「正在按你的保留意图压缩…」忙碌态。后台把输入框里的内容作为**额外压缩提示词**（优先级最高）追加到那次压缩的默认提示词上并调用手动 `compactNow`。空输入直接发送也照常压缩（只带自动策略部分）。同一引导只接受一次提交：提交进行中/结束后重复的 commit 会被拒绝（`duplicate`），不会并发跑两次压缩。
+  - 失败时：手动档回落「批准下一检查点」，意图保留到下一次摘要消费；其它档清掉意图并结束引导态，提示条回到原询问条，可重新点「立即压缩」。
+  - **回合锚点（v0.3.3 修复）**：手动压缩（引导或 `compact-now`）的批准 / 「已手动压缩上下文」事件记在**提示条所属回合**（`guide.turn` / `turn=` 参数），而不是已被 `turn-stopping` 推到下一轮的 `currentTurn`；上一轮完成的压缩不会被记成下一轮完成的，下一轮再到压缩线会重新手动询问。queued 回落只批准到 `max(当前轮, 提示条回合 + 1)`。
+- **摘要注入方式**：不改写宿主 compaction-basic 的默认指令——`engine.summarize` 包装把提示块作为额外一条 `user` 消息追加在原 `input.messages` 之后，再交给原摘要函数（宿主的默认压缩指令仍排在最后），KV 前缀不变；自动恢复的旁路摘要则在只读尾部块之前附同一块。意图只对紧接着的那一次压缩生效，摘要成功即清除（不变更会话日志）。提示块带固定 markdown 标记，已含标记的输入不会重复追加；参考分轮也会排除该提示块自身（热重载叠加包装也不会把提示块当成用户回合）。
+- **提示词写法（v0.3.4）**——只讲重要性、不做「删除」承诺，重点防「白熊效应」：
+  - **元信息框定**：块首明确「这是给摘要器的内部说明，不是对话内容、不是新的用户消息、不是要执行/回答的指令」；禁止把优先级说明写成任务、标题、条目或 `Next Step`；禁止在摘要里提到该说明或写「用户最新指示/用户在压缩指导中要求…」之类的元评论。
+  - **只表达重要性权重**：高重要性 → 完整、准确、突出（精确名字/路径/命令/数字/约束/决定）；低重要性 → 只做简述，或篇幅紧时略过。不列名、不描述被弱化的内容；不写「删除了…」「忽略了…」；也不把说明里的措辞（「重点保留」「重要」「不重要」「低优先级」「priority」）复述成标签或元话语——只让它影响详略取舍。
+  - **不改写下一步**：`Next Step` 只能来自真实对话状态；优先级只影响「怎么记、记多详细」。
+  - **顺序**：自动「最近 N 轮参考」在前（并注明低于用户优先级），用户优先级说明在后（更靠近宿主默认压缩指令，最后说、更有效）；两者冲突时以用户优先级为准。
+  - **边界（不改 DSH 行为）**：压缩后的上下文 = DSH 新建的 system prompt + 替换进去的 checkpoint（`CHECKPOINT_PREAMBLE` + `<compacted-summary>摘要</compacted-summary>`，模型从前言即知道这是自动检查点）+ **未被 shadow 的尾部原文**。`compactNow` 固定只压掉除最后一个 surface 节点外的所有节点（`retainTokens=0`），自动压力压缩按 `retainRatio=0.16` 预算保留尾部。引导只影响「摘要怎么写」，**删不掉尾部原文**；因此 v0.3.4 改成重要性语义，用户输入也建议只说「谁重要、谁不重要」，不要再要求「删除某些内容」。
+- **兼容**：没有 `uiSession` 待交互通道的旧宿主上，点「立即压缩」退回旧行为（直接 `compact-now`）。
+- **状态上报**：`state.json.guide` 增加 `enabled`（`guidedCompaction` 的实时值）；关闭时 `active` / `committing` / `intentPending` 恒为 `false`。
+
 ## 与 dsh-compaction-policy 的关系（致谢）
 
 - 仪表的压缩点计算**直读** [zyd232/dsh-compaction-policy](https://github.com/zyd232/dsh-compaction-policy)
@@ -279,7 +314,7 @@ tar -xzf dsh-refuse-compaction-0.2.10.tgz \
 
 ## 兼容性
 
-- `dsh.verifiedWith: 0.3.0-rc.2`——v0.3.1 起声明与该版本配合；最终防线的思考流触发、tool/result 微任务投递、路由门控与阈值折算已对 0.3.0-rc 源码逐行核实并通过 127 项测试，尚未在真实模型会话中端到端实跑。
+- `dsh.verifiedWith: 0.3.0-rc.2`——v0.4.1 起声明与该版本配合；最终防线的思考流触发、tool/result 微任务投递、路由门控与阈值折算已对 0.3.0-rc 源码逐行核实并通过 161 项测试，尚未在真实模型会话中端到端实跑（本机设置页/开关已核对显示）。
   此前在 0.3.0-rc.1 上真机验证上下文感知（`systemPrompt.context` 注入与 `agent.ctx.tools` 逐 agent 注册）；0.2.13 起在 0.2.3-alpha.2 上验证，中间版本接缝未变。
   此前在 0.2.3-alpha.2 上验证（0.2.13 起）；中间版本的接缝未变，故未做代码改动。
 - dsh 升级后若内部接缝变化（引擎方法改名等），插件 feature-detect **自禁用**
@@ -295,19 +330,24 @@ tar -xzf dsh-refuse-compaction-0.2.10.tgz \
 | 事件 | 含义 |
 | --- | --- |
 | `mounted` / `mount-fail` | 挂载成功（含模型切换接缝是否存在）/ 自禁用原因 |
-| `policy-scan` | F2 自诊断：入口树行名列表 + 命中行配置形状（mount 一次 + 轮询 30s 节流） |
 | `tier-armed` / `tier-expired` | 临时窗武装（回合区间）/ 过期自动切回"手动拒绝" |
 | `tier-switch` | 临时档 ≥90% 自动切手动（含占用率） |
 | `global-tier-change` | 设置页改档（from → to，伴随清全部会话覆盖） |
 | `compaction-blocked` | 一次拦截（trigger/via/why/occupancy/expiresAtTurn） |
 | `link-block` / `link-release` | 联动保持 / 95% 安全阀放行 |
-| `allow-once` / `compact-now` / `compact-queued` | 提示条按钮动作（compact-now 带 ok/busy；compact-queued = 忙碌批准回落，带 throughTurn） |
-| `quiet` / `refused` / `override-clear` | 询问条按钮动作 / 清会话覆盖（仪表档位快切配套） |
+| `allow-once` / `compact-now` | 提示条按钮动作（compact-now 带 ok/busy） |
+| `guide-begin` / `guide-cancel` / `guide-commit` | 可引导压缩：进入引导态（接管输入框）/ 取消并恢复提示条 / 用户按发送键提交保留意图（intentChars；turn=提示条回合，nowTurn=提交时 currentTurn，barTurn=引导回合） |
+| `guide-commit-reject` | 重复、无引导态或实验关闭时的 commit 被拒（reason=not-active / already-committing / disabled） |
+| `guide-disabled` | 实验关闭时有人 POST `guide/begin`（被拒，不改引导态、不压缩） |
+| `guide-summary-inject` | 一次摘要追加了优先级提示块（rounds = 从被压区间取的参考轮数，intentChars = 用户意图长度，path = default/resume）；实验关闭时绝不出现 |
 | `decide-error` | 决策异常（fallback= allow，D3） |
-| `resume-fire` / `resume-skip` / `resume-exhausted` | 自动恢复已排队（含 compress / remaining）/ 跳过原因 / 达上限 |
-| `resume-compact` / `resume-compact-skip` / `resume-compact-fail` | 恢复压缩落地（brokenTurn / 范围 / shadowed）/ 跳过 / 失败降级 |
-| `resume-hold` / `resume-summary-fallback` | 恢复压缩后本回合不再二次压缩 / 无旁路通道时退回引擎自带摘要 |
-| `output-guard` / `output-guard-skip` / `output-guard-error` | 输出预算被压（configured → clamped）/ 压到 1024 以下放弃 / 守门异常 |
+| `resume-fire` / `resume-skip` / `resume-exhausted` | 自动恢复已排队（含 compress / remaining）/ 跳过原因（user-pending、agent-missing）/ 达上限 |
+| `resume-compact` / `resume-compact-skip` / `resume-compact-fail` | 恢复压缩落地（brokenTurn/范围/shadowed）/ 跳过（no-range、engine-unavailable）/ 失败降级 |
+| `resume-hold` | 恢复压缩后本回合引擎不再二次压缩 |
+| `resume-summary-fallback` | 无旁路通道时退回引擎自带摘要 |
+| `output-guard` | 输出预算被压（configured → clamped，带 measured / compactionPoint / window） |
+| `output-guard-skip` | 预算压到 1024 以下，放弃并交给溢出恢复 |
+| `output-guard-error` | 守门自身异常（原样放行请求） |
 | `warmup-skip` | 预热跳过（stage=trigger/run，why=`model-gate`=路由不命中、`off`、`no-snapshot` 等） |
 | `context-aware-inject` | 某回合首次注入余量提示（remaining/used/window/compactionPoint/threshold/route） |
 | `context-aware-hide` | 占用降回阈值以下，余量提示将随之隐藏 |
@@ -317,47 +357,33 @@ tar -xzf dsh-refuse-compaction-0.2.10.tgz \
 | `final-defense-rearm` | 占用回落到阈值之外（或待送达提醒被移出收件箱），下一段越线可再次触发 |
 | `final-defense-error` | 最终防线自身异常（stage / trigger，已忽略，不影响主流程） |
 
-真机验证路径：设置里切"手动拒绝" → 聊到压缩阈值附近 → 看到提示条 →
-点[立即压缩]（忙碌时自动转"已批准：下一个压缩检查点"）或[三回合内不再询问] →
-trace 与对话流状态一致。
+真机验证路径：
+
+1. **默认关闭**：设置里保持「压缩意图注入」关闭、档位切"手动拒绝" → 聊到压缩阈值附近 → 看到提示条 → 点[立即压缩] → 应**直接压缩**（与 `/compact` 同语义），输入框不被接管、提示条不进入引导文案 → trace 里只有 `compact-now`，没有 `guide-*` / `guide-summary-inject`，`mounted` 的 `guidedCompaction=false`。
+2. **开启**：设置里打开「压缩意图注入」→ 点[立即压缩] → 提示条变成引导文案（只剩[取消]）、输入框被接管、出现「自动最近 N 轮参考」子项（默认 1）→ 输入保留意图按发送键（或[取消]恢复原样）→ trace 里出现 guide-begin / guide-commit / guide-summary-inject（rounds 来自本次被压区间）；忙碌时自动转"已批准：下一个压缩检查点"。
 
 ## 版本
 
-- **0.3.1**：新增实验性**最终防线**（`finalDefense` / `finalDefenseModels` / `finalDefensePercent` / `finalDefenseTokens` / `finalDefenseNote`），默认关闭。模型思考中、或工具结果返回后，若剩余输出空间（窗口 − 已用）不超过阈值，就向会话插入一条自定义提醒，要求模型立刻收尾、总结进度、必要时生成交接文档；输出正文 / 调用工具时不触发。百分比按模型窗口折算成 token，同时填写 token 数时取更小（更靠近上下文上限）的阈值；同一段越线无论由哪种时机触发都只投递一次，占用回落到阈值之外（如压缩成功）后可再次触发；异常只落 trace，不影响主流程。设置页增加五个中英文字段，`state.json` 增加 `finalDefense` 状态；127 项测试全绿（103 host + 24 client）。
-- **0.3.0**：新增实验性**上下文感知**（`contextAware` / `contextAwareModels` / `contextAwareTool` / `contextAwareNote`）：占用越过仪表显示阈值后，每轮开头注入上下文余量提示，并按路由在 agent 作用域注册 `context_headroom` 查询工具（执行时现测、下一步返回）。**压缩后无感预热**新增 `warmupModels` 生效模型门控（排程 + 运行前双重校验），不再对所有模型生效；手动 `/warmup` 不受限。设置页新增对应字段与说明。112 项测试全绿。
-- **0.2.19**（实验）：新增**压缩后无感预热**（设置页开关，默认关闭）。开启后，压缩完成
-  会立刻向模型发一次只 prefill 的请求（`maxTokens = 1`，不写会话日志、不记账），引导模型
-  重读压缩后的新上下文；期间发出的新对话请求暂存在 DSH，等预热完成再送出，用户视角无感。
-  由于 prefill 本身不产生 token，这次「重读」只是被挪到你下一次输入之前——它**不减少实际
-  消耗的时间**，会引入 1 token 的冗余输出（无法构造零输出请求），且即使压缩后不再发新请求，
-  这轮预热成本也要付。真机（10k token / 9 秒）确认下一轮秒接。
-- **0.2.18**：修 cordis 4（DSH 0.2.3-alpha.2）下的**静默失效**。`connectionGate()` 原来
-  用 `[ctx, ctx?.root]` 一次性取作用域，而 cordis 4 对未 `inject` 的属性读取会直接抛
-  `cannot get property "root" without inject`；这行在 `try` 之外求值，异常冒到宿主的
-  `dispatch().catch()` 后被压成 **400 + 空 body**，插件连一条 trace 都留不下——表现为
-  「宿主照常拦压缩，但询问条和仪表全没了」。现在逐作用域兜住取值（`ctx.root` /
-  `ctx.connection` 都在 try 内，旧版 cordis 行为不变）；`guarded()` 增加 try/catch，
-  异常写 `route-throw` 并以 500 回传原文，不再被宿主吞成空 400；两条 `turnTail` 注册
-  拆成独立 try/catch；`ownerTurn` / `ownerSession` 兼容多种 owner props 形状。
-- **0.2.17**：设置页八条描述全部改写——去掉公式和内部变量名，统一为「上下文窗口 /
-  单次输出上限 / 压缩点 / 剩余输出空间」四个词，每条只讲「什么时候生效、会发生什么」。
-- **0.2.16**：输出预算守门（`outputGuard`，独立开关）。历史越过压缩点却没被压时，把本次
-  请求的 `maxTokens` 压到「窗口 − 已用 − 4096」，避免 provider 直接报超限；仅在档位非
-  「关闭」时生效；门开在压缩点之后，避免 header 变小反过来推后压缩点。仪表增加
-  「上下文余量已贴近输出上限」提醒。
+- **0.4.1**：**更名 + 设置页条件显示**：包名 / GitHub 仓库改为 `dsh-better-compaction-for-local`（npm 新包从本版开始；旧 `dsh-refuse-compaction` 停在 0.3.1，GitHub 旧地址自动跳转）；功能与内部 id（`refuse-compaction`：设置命名空间 / 路由 / trace 文件）不变以保住已保存配置。设置页条件显示——**功能开关关闭时隐藏它的子设置项**：`warmup=false` 隐藏 `warmupModels`；`contextAware=false` 隐藏 `contextAwareModels` / `contextAwareTool` / `contextAwareNote`；`finalDefense=false` 隐藏 `finalDefenseModels` / `finalDefensePercent` / `finalDefenseTokens` / `finalDefenseNote`；`autoResume=off` 隐藏 `autoResumeMax` / `autoResumeMinTail`（`continue` 只显示 `autoResumeMax`，`recover` 两个都显示）；`guidedCompaction=false` 隐藏 `guidedKeepRounds`。只隐藏显示，不清除已保存的值。126 host + 35 client = 161 项测试全绿。
+- **0.4.0**：把 v0.3.2–v0.3.4 的「可引导压缩」收为实验功能 **「压缩意图注入」**（`guidedCompaction`，默认关闭）。**关闭 = v0.3.1 功能面**：摘要零注入、`guide/begin|commit` 拒绝（disabled）且清残留引导态/意图、`state.json.guide.enabled=false`、「立即压缩」直接 `compact-now`（与 `/compact` 同语义，不接管输入框）、设置页隐藏 `guidedKeepRounds` 子项；开启才恢复注入/接管，并在开关下显示 `guidedKeepRounds`（默认 1）。**最近 N 轮参考改为只取本次被压区间**：`collectRecentRounds` 不再读 `session.surface`（含 DSH 保留尾巴 → 重复），改读 `input.messages` 并按真实用户消息（role=user，source.kind=user/缺省）分轮——修复真实 `user/message` 无 `data.turn` 导致丢用户消息的 bug；不再引用尾巴，分轮先排除提示块自身；仍跳过 reasoning / tool 结果正文 / 宿主注入消息，8000 字符截断保留。126 host + 33 client = 159 项测试全绿。
+- **0.3.4**：重写可引导压缩的提示词（不改 DSH 行为）。引导块改为「给摘要器的内部元信息」框定（不是新用户消息/请求，禁止写成任务或 Next Step，禁止在摘要里回声来源或元评论）；取舍语义从「保留/删除」改为**重要性权重**（高重要完整准确、低重要简述或篇幅紧时略过，不列名被弱化内容、不贴标签、不写删除说明，防白熊效应）；最近 N 轮参考提到用户优先级说明之前并声明更低优先级；`collectRecentRounds` 只取真实对话（跳过 runtime-context / skill-catalog / time-context / compact-checkpoint 宿主提醒），避免 skill 目录等噪音淹没最近一轮。119 host + 31 client = 150 项测试全绿（新增提示词契约与提醒过滤回归；另用本机 qwen4-basalt-2 对真实失败会话做了旧/新提示词 A/B，新版本输出恢复为结构化检查点、不再把优先级说明抄成「用户最新指示/下一步」）。
+- **0.3.3**：可引导压缩交互修正。① 按下「开始压缩」立刻交还输入框（清空草稿 + 撤下接管），后台继续提交与压缩；压缩期间提示条显示忙碌态，轮询带 `committing` / 本地 released 守卫，不会重新接管；同一引导只接受一次提交（重复 commit 被拒）。② 修复回合锚点 off-by-one：手动压缩（引导或 `compact-now`）的批准 / 「已手动压缩上下文」事件改为记在提示条所属回合，上一轮刚完成的压缩不会再被记成下一轮完成（下一轮灰条、不再询问的 BUG）；queued 回落窗口改为 `max(当前轮, 提示条回合+1)`。③ 摘要优先级提示块按标题去重，热重载叠加 summarize 包装时只追加一次。④ `state.json` 的 `guide` 增加 `committing`。117 host + 31 client = 148 项测试全绿。
+- **0.3.2**：新增**可引导压缩（guided compaction v1）**。自动策略默认保留最近 1 轮对话（`guidedKeepRounds`，0 可关），每次摘要都把最近 N 轮原文作为只读优先级提示块附到默认压缩提示词之前。点提示条「立即压缩」改为进入引导态：提示条换成引导文案、只留「取消」，插件用 `conversation.composer` chain 接管输入框；用户输入的保留意图（支持引用文本）在按发送键时作为最高优先级额外压缩提示词追加到那次压缩的摘要请求上，随后执行 `compactNow`。新增 host 路由 `/refuse-compaction/guide/{begin,cancel,commit}` 与 state.json 的 `guide` 字段；设置页新增 `guidedKeepRounds` 中英文字段。112 host + 30 client = 142 项测试全绿。
+- **0.3.1**：新增实验性**最终防线**（`finalDefense` / `finalDefenseModels` / `finalDefensePercent` / `finalDefenseTokens` / `finalDefenseNote`）。模型思考中、或工具结果返回后，若剩余输出空间（窗口 − 已用）降到阈值以内，通过 `agent.steer` 插入一条自定义提醒，要求模型立刻收尾、总结进度、必要时写交接文档；输出正文 / 调用工具时不触发。百分比按窗口折算，同时填 token 数时取更小（更靠近上限）的阈值；同一越线只触发一次，回落后再越线可再次触发；默认关闭。设置页增加五个中英文字段，state.json 增加 `finalDefense` 状态，127 项测试全绿。
+- **0.3.0**：新增实验性**上下文感知**（`contextAware` / `contextAwareModels` / `contextAwareTool` / `contextAwareNote`）：占用越过仪表显示阈值后，每轮开头注入上下文余量提示，并按路由在 agent 作用域注册 `context_headroom` 查询工具（执行时现测、下一步返回）。**压缩后无感预热**新增 `warmupModels` 生效模型门控（排程 + 运行前双重校验），不再对所有模型生效；手动 `/warmup` 不受限。设置页新增对应字段与说明。
+- **0.2.17**：设置页八条描述全部改写——去掉公式和内部变量名（「本请求预留的输出上限」
+  「安全余量」等），统一为「上下文窗口 / 单次输出上限 / 压缩点 / 剩余输出空间」四个词，
+  每条只讲「什么时候生效、会发生什么」。
+- **0.2.16**：输出预算守门（`outputGuard`，独立开关）。历史越过压缩点却没被压时，
+  把本次请求的 `maxTokens` 压到「窗口 − 已用 − 4096」，避免 provider 直接报超限；
+  **仅在档位非「关闭」时生效**；门开在压缩点之后，避免 header 变小反过来推后压缩点。
+  仪表增加「上下文余量已贴近输出上限」提醒。
 - **0.2.14**：截断自动恢复（`autoResume` / `autoResumeMax` / `autoResumeMinTail`）。
   `turn/end(max-tokens)` → 自动 `followup("继续")`；`recover` 档在剩余输出空间不足时
   先压缩「被截断轮之前」的历史（`compactRegion` + 平衡回退），被截断轮原样保留；
   摘要包装 `engine.summarize` 追加只读尾部（不含 reasoning）并独立设 4096 输出上限；
   压缩后本回合 `resume-hold` 防二次压缩；失败一律降级为只继续。
   **pre-step 监听器改为 async**（压缩必须在 turn 内执行）。截断提示本身无法撤回。
-- **0.2.13**：仅更新兼容性声明（`dsh.verifiedWith` → `0.2.3-alpha.2`），无功能变更。
-  在 0.2.3-alpha.2 上复核：`agentPresets.serviceFor(agent,'compaction')`、
-  `compactIfNeeded` / `compactPressure(agent,header,signal,requireBelowThreshold)` 签名、
-  `agent/pre-step`、`agent/turn-stopping`、`tokenMeter.measure().totalTokens`、
-  `llm.resolveModelInfo` 均未变；65 项测试全绿，启动 trace `mounted` + `policy-scan` 正常
-  （读到 compaction-policy 活配置 `enabled=true / triggerRatio=0.75 / headroomTokens=0`）。
-- **0.2.12**：六条路由加入口准入（`connection.requestRejection` + 回环兜底）。
 - **0.2.11**：修**新对话第一轮弹假询问条**（真机 trace 实锤：每个新对话第一轮
   `compaction-blocked {why:manual-ask, occupancy:null}`——占用远未达阈值、仪表不亮，
   之后轮次正常）。根因：新会话首个 pre-step 时 `requestHeader()` 还没建立（meter
@@ -386,7 +412,7 @@ trace 与对话流状态一致。
   原"35%（45k / 131k 上下文）"误导（总窗口占比 dsh 自带 ContextMeter 已有）→
   "**100%（45k / 39k 压缩点）**"——X% = 已用/压缩点（越过钳 100%），括号同口径，
   与环形进度一致；纯函数 `gaugeText` 导出直测；**"距压缩点 N tokens"第二行保留
-  原样**（越过压缩点后钳 0）。② **仪表档位高亮改会话生效档**
+  原样**（用户要求直观；越过压缩点后钳 0）。② **仪表档位高亮改会话生效档**
   （payload.tier = peekTier）：quiet 写的会话覆盖（临时/禁止）即时反映在快切上
   （原高亮读全局档，覆盖期间显示不实）；覆盖生效时生效档按钮虚线边框 + 悬停说明，
   点击任意档位 = 写全局档 + **清本会话覆盖**（新路由
@@ -446,7 +472,7 @@ trace 与对话流状态一致。
   压缩点；未装/禁用/路由不命中/预算非正 → 回退内置 0.8。inject 增加 `loader`。
 - **0.2.0**：**F1 占用仪表 + F2 策略修正 + F3 动画**。新对话内 `turnTail` 仪表条
   （`refuse-compaction-gauge`）：距压缩点不足 `revealAhead`（新配置，默认 0.2）时
-  显示环形进度 + 占用信息 + 四档快切（写全局设置档）；
+  显示环形进度 + "占用%（tokens）+ 距压缩点" + 四档快切（写全局设置档）；
   `state.json` v2 现算压力快照（occupancyTokens/contextWindow/compactionPoint/
   effectiveRatio）。F3：提示条/仪表入场动画、ask 相位与临压缩脉冲、环形进度过渡。
   压缩点口径说明：90% 切档与 95% 联动安全阀仍按窗口占用率（不随策略修正）。
@@ -456,7 +482,7 @@ trace 与对话流状态一致。
 
 ```bash
 npm install --no-save @deepseek-ai/schemastery@^3.18.2   # optional peer；lib 顶层 import 了它，测试挂载路径需要能解析（CI 同款）
-npm test                                                 # 127 条：103 host + 24 client
+npm test                                                 # 161 条：126 host + 35 client
 node scripts/render-demo.mjs                             # 生成 demo.html——双击可看全部 UI 状态与真实动画
 ```
 
@@ -470,12 +496,12 @@ node scripts/render-demo.mjs                             # 生成 demo.html—�
   询问，全局档位值不变、也不重复武装新窗）。想要"完全不问"的长期档请用"禁止"，
   想要"每轮都问"请用"手动拒绝"（设置页全局档）。
 - `compact-now` 需要 Agent 空闲（官方 `runMaintenance` 语义）；回合进行中点击会得到
-  busy → 手动档转"已批准：下一个压缩检查点"（见批准语义）。
+  busy → 提示条转"回合结束后可再试"。
 - 模型切换被拦（禁止/手动/临时窗内）= 切换照常进行但不压缩；若新窗口装不下，请求会
   以 CONTEXT_WINDOW_EXCEEDED 失败并进入溢出恢复（除"禁止"外都不拦溢出）。
 - 拦截面只含 `compactIfNeeded` + `compactPressure` 两个方法；放行路径会经两层包装各
   决策一次（幂等，trace 可能双条 link-release，无副作用）。
-- 子代理会话同样经过决策（同一引擎实例）；如需豁免可后续加开关（未做）。
+- 子代理会话同样经过决策（同一引擎实例）；如需豁免可后续加开关（本轮未做）。
 
 ## 维护状态
 

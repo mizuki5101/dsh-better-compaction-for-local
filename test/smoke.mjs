@@ -1,5 +1,5 @@
 /**
- * dsh-refuse-compaction 冒烟测试：mock CompactionEngine + tokenMeter + llm，
+ * dsh-better-compaction-for-local 冒烟测试：mock CompactionEngine + tokenMeter + llm，
  * 直接驱动 apply() 的包装与监听器。
  *
  * mock 引擎实装 basic 引擎的内部调用形态：compactIfNeeded('pressure') 内部
@@ -51,11 +51,13 @@ function cell(value) {
   return { get: () => value }
 }
 
-function makeConfig({ tier = 'off', spareOverflow = false, promptBar = true, tierThrows = false, autoResume = 'off', autoResumeMax = 2, autoResumeMinTail = 8192, outputGuard = 'auto', warmup = false, warmupIdleMs = 3000, warmupAwaitMaxMs = 60000, warmupModels = '*', contextAware = false, contextAwareModels = '*', contextAwareTool = true, contextAwareNote, finalDefense = false, finalDefenseModels = '*', finalDefensePercent = 0, finalDefenseTokens = 0, finalDefenseNote } = {}) {
+function makeConfig({ tier = 'off', spareOverflow = false, promptBar = true, guidedCompaction = false, guidedKeepRounds = 1, tierThrows = false, autoResume = 'off', autoResumeMax = 2, autoResumeMinTail = 8192, outputGuard = 'auto', warmup = false, warmupIdleMs = 3000, warmupAwaitMaxMs = 60000, warmupModels = '*', contextAware = false, contextAwareModels = '*', contextAwareTool = true, contextAwareNote, finalDefense = false, finalDefenseModels = '*', finalDefensePercent = 0, finalDefenseTokens = 0, finalDefenseNote } = {}) {
   return {
     tier: tierThrows ? { get() { throw new Error('cell exploded') } } : cell(tier),
     spareOverflow: cell(spareOverflow),
     promptBar: cell(promptBar),
+    guidedCompaction: cell(guidedCompaction),
+    guidedKeepRounds: cell(guidedKeepRounds),
     autoResume: cell(autoResume),
     autoResumeMax: cell(autoResumeMax),
     autoResumeMinTail: cell(autoResumeMinTail),
@@ -80,7 +82,12 @@ function makeConfig({ tier = 'off', spareOverflow = false, promptBar = true, tie
  * mock CompactionEngine：记录三方法调用；compactIfNeeded('pressure') 内部
  * this.compactPressure（与 basic 引擎同款内部形态，检验包装幂等）。
  */
-function makeEngine({ result = null, failIfNeeded = false, failNow, failRegion } = {}) {
+function makeEngine({ result = null, failIfNeeded = false, failNow, failRegion, summarizeOnNow = false, summarizeInput } = {}) {
+  // 摘要输入可注入：默认给一段与两个回合表面无关的 history（不含真实用户回合 → 不会触发最近轮参考）。
+  const inputForSummary = (range) => {
+    if (typeof summarizeInput === 'function') return summarizeInput(range)
+    return summarizeInput ?? { messages: [{ role: 'user', content: [{ type: 'text', text: 'history' }] }] }
+  }
   const engine = {
     ifNeededCalls: [],
     pressureCalls: [],
@@ -101,6 +108,9 @@ function makeEngine({ result = null, failIfNeeded = false, failNow, failRegion }
     async compactNow(agent, signal) {
       engine.nowCalls.push({ agent })
       if (failNow) throw failNow
+      if (summarizeOnNow) {
+        await engine.summarize(inputForSummary(), agent, signal)
+      }
       return { shadowedSeqs: [1, 2] }
     },
     // 自动恢复走的公开压缩入口（引擎侧 fixed owner='current-turn'）；
@@ -108,7 +118,7 @@ function makeEngine({ result = null, failIfNeeded = false, failNow, failRegion }
     async compactRegion(start, end, agent, signal) {
       engine.regionCalls.push({ start, end })
       if (failRegion) throw failRegion
-      await engine.summarize({ messages: [{ role: 'user', content: [{ type: 'text', text: 'history' }] }] }, agent, signal)
+      await engine.summarize(inputForSummary({ start, end }), agent, signal)
       return { shadowedSeqs: [start, end], startSeq: start, endSeq: end }
     },
     // protected 摘要钩子（实例属性遮蔽的包装目标）
@@ -135,6 +145,8 @@ function mockHarness({
   tier = 'off',
   spareOverflow = false,
   promptBar = true,
+  guidedCompaction = false,
+  guidedKeepRounds = 1,
   engine = makeEngine(),
   compactionMissing = false,
   tierThrows = false,
@@ -294,7 +306,7 @@ function mockHarness({
       },
     },
   }
-  const config = makeConfig({ tier, spareOverflow, promptBar, tierThrows, autoResume, autoResumeMax, autoResumeMinTail, outputGuard, warmup, warmupIdleMs, warmupAwaitMaxMs, warmupModels, contextAware, contextAwareModels, contextAwareTool, contextAwareNote, finalDefense, finalDefenseModels, finalDefensePercent, finalDefenseTokens, finalDefenseNote })
+  const config = makeConfig({ tier, spareOverflow, promptBar, guidedCompaction, guidedKeepRounds, tierThrows, autoResume, autoResumeMax, autoResumeMinTail, outputGuard, warmup, warmupIdleMs, warmupAwaitMaxMs, warmupModels, contextAware, contextAwareModels, contextAwareTool, contextAwareNote, finalDefense, finalDefenseModels, finalDefensePercent, finalDefenseTokens, finalDefenseNote })
   apply(ctx, config)
   // 自动探针：触发一次包装安装（turn=0 → 不记回合、不武装临时窗），
   // 模拟真实时序里 pre-step 先于首次压缩尝试。显式 preStep 调用保持幂等。
@@ -333,10 +345,15 @@ function attemptOverflow(h) {
   return h.engine.compactIfNeeded(h.agent, 'context-overflow', new AbortController().signal)
 }
 
-async function callRoute(h, routePath, { method = 'GET', query = '', headers } = {}) {
+async function callRoute(h, routePath, { method = 'GET', query = '', headers, body } = {}) {
   const handler = h.routes.get(routePath)
   assert.ok(handler, `route ${routePath} not registered`)
-  const req = { method, url: query === '' ? routePath : `${routePath}?${query}`, ...(headers === undefined ? {} : { headers }) }
+  const req = {
+    method,
+    url: query === '' ? routePath : `${routePath}?${query}`,
+    ...(headers === undefined ? {} : { headers }),
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  }
   const res = {
     code: 0,
     body: '',
@@ -1179,6 +1196,59 @@ function twoTurnSurface() {
     { seq: 3, type: 'assistant/message', data: { turn: 1, message: { content: [{ type: 'text', text: 'old answer' }] } } },
     { seq: 4, type: 'user/message', data: { turn: 2, message: { content: [{ type: 'text', text: 'latest request' }] } } },
     { seq: 5, type: 'assistant/message', data: { turn: 2, message: { content: [{ type: 'text', text: 'truncated answer' }] } } },
+  ]
+}
+
+/**
+ * 把 fixture surface 事件投影成摘要 input.messages（模拟 DSH buildSummarizationInput：
+ * system 头 + 被 shadow 区间派生的消息）。真实 user/message 的 data 就是
+ * { role, content, source, id }；fixture 里还在 data.message.content 上，这里两种都收。
+ */
+function messagesFromSurface(surface, { fromSeq = -Infinity, toSeq = Infinity } = {}) {
+  const messages = []
+  for (const event of surface) {
+    if (event.seq < fromSeq || event.seq > toSeq) continue
+    if (event.type === 'user/message') {
+      const data = event.data ?? {}
+      const content = data.message?.content ?? data.content
+      if (!Array.isArray(content)) continue
+      messages.push({ role: 'user', ...(data.source === undefined ? {} : { source: data.source }), content })
+    } else if (event.type === 'assistant/message') {
+      const data = event.data ?? {}
+      const content = data.message?.content ?? data.content
+      if (!Array.isArray(content)) continue
+      messages.push({ role: 'assistant', ...(data.message?.source === undefined ? {} : { source: data.message.source }), content })
+    } else if (event.type === 'tool/result') {
+      const content = event.data?.message?.content
+      if (Array.isArray(content)) messages.push({ role: 'tool', content })
+    }
+  }
+  return messages
+}
+
+/** twoTurnSurface 的「整段被压缩区间」input（两个回合都在区间里）。 */
+function twoTurnInput() {
+  return { messages: messagesFromSurface(twoTurnSurface()) }
+}
+
+/**
+ * 真实形状的压缩区间 fixture：user/message 的 data 直接是 { role, content, source, id }，
+ * 没有 data.turn、没有 data.message 包裹（与真实 session 日志一致）。
+ * 里面混入宿主注入的 user-role 消息、tool 结果、reasoning，用来验证过滤。
+ */
+function realSpanMessages() {
+  return [
+    { role: 'system', content: [{ type: 'text', text: 'SYSTEM NOISE' }] },
+    { role: 'user', source: { kind: 'runtime-context' }, content: [{ type: 'text', text: 'RUNTIME CONTEXT NOISE' }] },
+    { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'first request' }] },
+    { role: 'assistant', content: [{ type: 'reasoning', text: 'SECRET_REASONING' }, { type: 'text', text: 'first answer' }] },
+    { role: 'tool', content: [{ type: 'text', text: 'TOOL RESULT NOISE' }] },
+    { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'second request' }] },
+    { role: 'user', source: { kind: 'skill-catalog' }, content: [{ type: 'text', text: 'SKILL CATALOG NOISE' }] },
+    { role: 'assistant', content: [{ type: 'text', text: 'second answer' }, { type: 'tool-call', name: 'read_file' }] },
+    { role: 'user', source: { kind: 'compact-checkpoint' }, content: [{ type: 'text', text: 'OLD CHECKPOINT NOISE' }] },
+    { role: 'user', source: { kind: 'time-context' }, content: [{ type: 'text', text: 'TIME NOISE' }] },
+    { role: 'user', source: { kind: 'agent-instructions' }, content: [{ type: 'text', text: 'INSTRUCTIONS NOISE' }] },
   ]
 }
 
@@ -2270,4 +2340,636 @@ test('最终防线：state.json 上报最终防线状态（enabled/models/percen
   const delivered = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=1` })
   assert.equal(delivered.json.finalDefense.fired, true)
   assert.equal(delivered.json.finalDefense.pending, false, '已送达后 pending 清除')
+})
+
+
+/* -------------------------------------------------------------------------- */
+/* 15. 可引导压缩（guided compaction）：自动保留最近 N 轮 + 用户意图注入           */
+/* -------------------------------------------------------------------------- */
+
+test('压缩意图注入：实验开关默认关闭（false），guidedKeepRounds 默认 1', () => {
+  const cfg = Config({})
+  assert.equal(typeof cfg.guidedCompaction.get, 'function', 'guidedCompaction 是 volatile 活单元格')
+  assert.equal(cfg.guidedCompaction.get(), false, '压缩意图注入实验功能默认关闭')
+  assert.equal(typeof cfg.guidedKeepRounds.get, 'function')
+  assert.equal(cfg.guidedKeepRounds.get(), 1)
+})
+
+test('可引导压缩：每次摘要自动附加「最近 1 轮对话原文」只读提示块（只取文字，不取 reasoning/旧轮）', async () => {
+  const surface = [
+    { seq: 1, type: 'system/message', data: {} },
+    { seq: 2, type: 'user/message', data: { turn: 1, source: { kind: 'user' }, message: { content: [{ type: 'text', text: 'old request' }] } } },
+    { seq: 3, type: 'assistant/message', data: { turn: 1, message: { content: [{ type: 'text', text: 'old answer' }] } } },
+    { seq: 4, type: 'user/message', data: { turn: 2, source: { kind: 'user' }, message: { content: [{ type: 'text', text: 'latest request' }] } } },
+    { seq: 5, type: 'assistant/message', data: { turn: 2, message: { content: [{ type: 'text', text: 'latest answer' }, { type: 'reasoning', text: 'SECRET_REASONING' }] } } },
+  ]
+  const h = mockHarness({ tier: 'off', guidedCompaction: true, guidedKeepRounds: 1, surfaceEvents: surface })
+  const input = { messages: messagesFromSurface(surface) }
+  const originalMessages = input.messages
+  await h.engine.summarize(input, h.agent, new AbortController().signal)
+  assert.equal(input.messages, originalMessages, '原 input 对象不被就地修改')
+  assert.equal(h.engine.summarizeCalls.length, 1)
+  const messages = h.engine.summarizeCalls[0].input.messages
+  assert.equal(messages.length, originalMessages.length + 1, '额外追加一条 user 优先级提示')
+  const guideText = JSON.stringify(messages[messages.length - 1])
+  assert.match(guideText, /Recent-rounds reference/)
+  assert.match(guideText, /latest request/)
+  assert.match(guideText, /latest answer/)
+  assert.match(guideText, /span being condensed/, '措辞明确参考来自被压缩区间')
+  assert.doesNotMatch(guideText, /old request/, '只保留最近 1 轮（旧轮不附）')
+  assert.doesNotMatch(guideText, /SECRET_REASONING/, '绝不把 reasoning 塞进提示块')
+  assert.ok(traceEvents(h.traceStart).some(e => e.ev === 'guide-summary-inject' && e.rounds === 1), 'trace 记录注入')
+})
+
+test('可引导压缩：guidedKeepRounds=2 附最近 2 轮；0 关闭自动附加', async () => {
+  const h2 = mockHarness({ tier: 'off', guidedCompaction: true, guidedKeepRounds: 2, surfaceEvents: twoTurnSurface() })
+  await h2.engine.summarize(twoTurnInput(), h2.agent, new AbortController().signal)
+  const text2 = JSON.stringify(h2.engine.summarizeCalls[0].input.messages)
+  assert.match(text2, /the latest 2 round\(s\)/)
+  assert.match(text2, /old request/)
+  assert.match(text2, /latest request/)
+  const h0 = mockHarness({ tier: 'off', guidedCompaction: true, guidedKeepRounds: 0, surfaceEvents: twoTurnSurface() })
+  const original = twoTurnInput()
+  await h0.engine.summarize(original, h0.agent, new AbortController().signal)
+  assert.equal(h0.engine.summarizeCalls[0].input.messages, original.messages, '0 = 不追加自动展示块，原样委托')
+  assert.equal(h0.engine.summarizeCalls[0].input.messages.length, original.messages.length)
+  assert.ok(!JSON.stringify(h0.engine.summarizeCalls[0].input).includes('Recent-rounds reference'))
+})
+
+test('可引导压缩：guide/begin 进入引导态（提示条显示 guide 相位、原事件保留）；取消后恢复原样', async () => {
+  const h = mockHarness({ tier: 'manual', tokens: 90000, guidedCompaction: true })
+  await preStep(h, 1)
+  await preStep(h, 1)
+  assert.equal(await attemptPressure(h), null, '先拦截一次（manual-ask）')
+  const before = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=1` })
+  assert.equal(before.json.phase, 'ask')
+  const bad = await callRoute(h, '/refuse-compaction/guide/begin', { query: `sessionId=${h.sid}&turn=1` })
+  assert.equal(bad.code, 405, '只接受 POST')
+  const begun = await callRoute(h, '/refuse-compaction/guide/begin', { method: 'POST', query: `sessionId=${h.sid}&turn=1` })
+  assert.equal(begun.json.ok, true)
+  assert.equal(begun.json.guide.active, true)
+  const during = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=1` })
+  assert.equal(during.json.phase, 'guide')
+  assert.equal(during.json.event.phase, 'guide', '提示条相位改 guide')
+  assert.equal(during.json.event.why, 'manual-ask', '原事件内容保留（取消时可恢复）')
+  assert.equal(during.json.eventTurn, 1)
+  assert.equal(during.json.guide.active, true)
+  assert.equal(during.json.guide.intentPending, false)
+  assert.equal(h.engine.nowCalls.length, 0, '进入引导态不立刻压缩')
+  const cancelled = await callRoute(h, '/refuse-compaction/guide/cancel', { method: 'POST', query: `sessionId=${h.sid}` })
+  assert.equal(cancelled.json.ok, true)
+  const after = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=1` })
+  assert.equal(after.json.phase, 'ask', '取消后提示条恢复原来的 ask 形态')
+  assert.equal(after.json.event.phase, 'ask')
+  assert.equal(after.json.event.why, 'manual-ask')
+  assert.equal(after.json.eventTurn, 1)
+  assert.equal(after.json.guide.active, false)
+  assert.equal(h.engine.nowCalls.length, 0, '取消绝不触发压缩')
+})
+
+test('可引导压缩：发送保留意图 → compactNow 的摘要追加用户意图（最高优先级）+ 最近 1 轮，且只生效一次', async () => {
+  const engine = makeEngine({ summarizeOnNow: true, summarizeInput: twoTurnInput() })
+  const h = mockHarness({ tier: 'manual', tokens: 90000, guidedCompaction: true, engine, surfaceEvents: twoTurnSurface() })
+  await preStep(h, 1)
+  await preStep(h, 1)
+  assert.equal(await attemptPressure(h), null)
+  await callRoute(h, '/refuse-compaction/guide/begin', { method: 'POST', query: `sessionId=${h.sid}&turn=1` })
+  const committed = await callRoute(h, '/refuse-compaction/guide/commit', {
+    method: 'POST',
+    query: `sessionId=${h.sid}`,
+    body: { intent: '删掉早期调研，重点保留接口签名与 TODO' },
+  })
+  assert.equal(committed.json.ok, true)
+  assert.equal(committed.json.shadowed, 2)
+  assert.equal(engine.nowCalls.length, 1)
+  assert.equal(engine.summarizeCalls.length, 1)
+  const messages = engine.summarizeCalls[0].input.messages
+  const guideText = JSON.stringify(messages[messages.length - 1])
+  assert.match(guideText, /User priority note/)
+  assert.match(guideText, /删掉早期调研，重点保留接口签名与 TODO/, '用户原话逐字进摘要提示')
+  assert.match(guideText, /Recent-rounds reference/)
+  assert.match(guideText, /latest request/)
+  const after = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=1` })
+  assert.equal(after.json.guide.active, false, '提交后退出引导态')
+  assert.equal(after.json.guide.intentPending, false, '意图已被消费')
+  assert.equal(after.json.phase, 'compacted')
+  // 再次压缩（自动路径）：不重复携带旧意图，但自动最近 1 轮仍然生效
+  await engine.summarize(twoTurnInput(), h.agent, new AbortController().signal)
+  const second = JSON.stringify(engine.summarizeCalls[1].input.messages)
+  assert.doesNotMatch(second, /删掉早期调研/, '用户意图只影响那一次压缩')
+  assert.match(second, /latest request/)
+})
+
+test('可引导压缩：空输入发送也启动压缩（不带用户意图段，仅自动保留最近 1 轮）', async () => {
+  const engine = makeEngine({ summarizeOnNow: true, summarizeInput: twoTurnInput() })
+  const h = mockHarness({ tier: 'manual', tokens: 90000, guidedCompaction: true, engine, surfaceEvents: twoTurnSurface() })
+  await preStep(h, 1)
+  await preStep(h, 1)
+  await attemptPressure(h)
+  await callRoute(h, '/refuse-compaction/guide/begin', { method: 'POST', query: `sessionId=${h.sid}&turn=1` })
+  const res = await callRoute(h, '/refuse-compaction/guide/commit', {
+    method: 'POST',
+    query: `sessionId=${h.sid}`,
+    body: { intent: '   ' },
+  })
+  assert.equal(res.json.ok, true)
+  assert.equal(engine.summarizeCalls.length, 1)
+  const text = JSON.stringify(engine.summarizeCalls[0].input.messages)
+  assert.doesNotMatch(text, /User priority note/)
+  assert.match(text, /Recent-rounds reference/)
+})
+
+test('可引导压缩：commit 时引擎忙（manual）→ queued + 保留意图，下一次自动压缩摘要才消费意图', async () => {
+  const engine = makeEngine({ failNow: Object.assign(new Error('idle required'), { kind: 'busy' }) })
+  const h = mockHarness({ tier: 'manual', tokens: 90000, guidedCompaction: true, engine, surfaceEvents: twoTurnSurface() })
+  await preStep(h, 1)
+  await preStep(h, 1)
+  await attemptPressure(h)
+  await callRoute(h, '/refuse-compaction/guide/begin', { method: 'POST', query: `sessionId=${h.sid}&turn=1` })
+  const res = await callRoute(h, '/refuse-compaction/guide/commit', {
+    method: 'POST',
+    query: `sessionId=${h.sid}`,
+    body: { intent: '保留 API 设计' },
+  })
+  assert.equal(res.json.ok, false)
+  assert.equal(res.json.busy, true)
+  assert.equal(res.json.queued, true, '手动档忙碌回落批准下一检查点')
+  const s = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=1` })
+  assert.equal(s.json.phase, 'queued')
+  assert.equal(s.json.guide.active, false)
+  assert.equal(s.json.guide.intentPending, true, '批准未落地，意图留给下一次压缩')
+  h.engine.result = { shadowedSeqs: [8] }
+  assert.deepEqual(await attemptPressure(h), { shadowedSeqs: [8] }, '批准后放行引擎自己的压缩')
+  await h.engine.summarize(twoTurnInput(), h.agent, new AbortController().signal)
+  const guideText = JSON.stringify(h.engine.summarizeCalls[0].input.messages)
+  assert.match(guideText, /保留 API 设计/)
+  const s2 = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=1` })
+  assert.equal(s2.json.guide.intentPending, false, '意图被消费一次')
+})
+
+test('可引导压缩：非手动档 commit 失败 → 清意图、保持引导态可重试或取消', async () => {
+  const h = mockHarness({
+    tier: 'forbid',
+    tokens: 90000,
+    guidedCompaction: true,
+    engine: makeEngine({ failNow: new Error('summarizer exploded') }),
+    surfaceEvents: twoTurnSurface(),
+  })
+  await preStep(h, 1)
+  await preStep(h, 1)
+  await callRoute(h, '/refuse-compaction/guide/begin', { method: 'POST', query: `sessionId=${h.sid}&turn=1` })
+  const res = await callRoute(h, '/refuse-compaction/guide/commit', {
+    method: 'POST',
+    query: `sessionId=${h.sid}`,
+    body: { intent: '保留 X' },
+  })
+  assert.equal(res.json.ok, false)
+  assert.equal(res.json.busy, false)
+  assert.equal(res.json.queued, false)
+  assert.match(res.json.error, /summarizer exploded/)
+  const s = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=1` })
+  assert.equal(s.json.guide.active, false, '失败后结束引导态（客户端已交还输入框），提示条可重新操作')
+  assert.equal(s.json.guide.intentPending, false, '失败不残留意图')
+  // 引导态已清：可以再次点「立即压缩」重新进入
+  const again = await callRoute(h, '/refuse-compaction/guide/begin', { method: 'POST', query: `sessionId=${h.sid}&turn=1` })
+  assert.equal(again.json.ok, true)
+  const s2 = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=1` })
+  assert.equal(s2.json.guide.active, true, '可重新进入引导态')
+})
+
+test('可引导压缩：自动恢复的旁路摘要也带自动保留的最近 1 轮（位于尾部/指令之前）', async () => {
+  const captured = []
+  async function* fakeStream(options) {
+    captured.push(options)
+    yield { type: 'block-end', index: 0, block: { type: 'text', text: '## Next Step\n- keep going' } }
+    yield { type: 'finish', reason: { kind: 'completed' } }
+  }
+  const surface = twoTurnSurface()
+  const h = mockHarness({
+    tier: 'off',
+    guidedCompaction: true,
+    autoResume: 'recover',
+    contextWindow: 61440,
+    tokens: 50000,
+    maxTokens: 32768,
+    surfaceEvents: surface,
+    // 自动恢复的 compactRegion(2,3) 只压 turn 1；turn 2 是 DSH 原样保留的尾巴。
+    engine: makeEngine({
+      summarizeInput: (range) => ({ messages: messagesFromSurface(surface, { fromSeq: range.start, toSeq: range.end }) }),
+    }),
+    llmStream: fakeStream,
+  })
+  await fireTurnEnd(h, 2)
+  await preStep(h, 3, [h.agent.followups[0]])
+  assert.equal(captured.length, 1)
+  const messages = captured[0].messages
+  const idxOf = (needle) => messages.findIndex(m => JSON.stringify(m).includes(needle))
+  const guideIdx = idxOf('Recent-rounds reference')
+  const tailIdx = idxOf('MOST RECENT TURN')
+  const instrIdx = idxOf('You are now acting as a compaction engine')
+  assert.ok(guideIdx >= 0, '旁路摘要也附加自动优先级块')
+  assert.ok(tailIdx > guideIdx, '尾部块在引导块之后')
+  assert.ok(instrIdx > tailIdx, '默认压缩指令仍在最后')
+  assert.match(JSON.stringify(messages[guideIdx]), /old answer/, '参考只来自被压区间（turn 1）')
+  assert.doesNotMatch(JSON.stringify(messages[guideIdx]), /truncated answer/, '不引用 DSH 原样保留的尾巴（turn 2）')
+  assert.match(JSON.stringify(messages[tailIdx]), /truncated answer/, '尾巴块照旧带被截断轮原文')
+})
+
+
+/* -------------------------------------------------------------------------- */
+/* 16. 引导压缩后续修复：按下发送键立刻交还 + 回合锚点（不再把上轮压缩算成下轮）     */
+/* -------------------------------------------------------------------------- */
+
+test('回归：上一轮（提示条回合）完成压缩、currentTurn 已推进到下一轮后，下一轮再到压缩线必须重新询问', async () => {
+  const engine = makeEngine({ summarizeOnNow: true })
+  const h = mockHarness({ tier: 'manual', tokens: 90000, guidedCompaction: true, engine, surfaceEvents: twoTurnSurface() })
+  await preStep(h, 1)
+  await preStep(h, 1)
+  assert.equal(await attemptPressure(h), null, '回合 1：手动询问')
+  const ask1 = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=1` })
+  assert.equal(ask1.json.phase, 'ask')
+  // 回合 1 结束：turn-stopping 已把 currentTurn 推进到 2。用户这时才点「立即压缩」并提交保留意图。
+  turnEnd(h, 1)
+  await callRoute(h, '/refuse-compaction/guide/begin', { method: 'POST', query: `sessionId=${h.sid}&turn=1` })
+  const res = await callRoute(h, '/refuse-compaction/guide/commit', {
+    method: 'POST',
+    query: `sessionId=${h.sid}`,
+    body: { intent: '保留 A' },
+  })
+  assert.equal(res.json.ok, true)
+  assert.equal(res.json.turn, 1, '压缩记在提问那一轮（回合 1），不是已推进到的回合 2')
+  const afterCommit = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=1` })
+  assert.equal(afterCommit.json.phase, 'compacted')
+  assert.equal(afterCommit.json.eventTurn, 1, '灰条属于回合 1')
+  // 下一轮（回合 2）马上又顶到压缩线 → 必须重新手动询问，不能静默放行、也不能显示上一轮的灰条
+  await preStep(h, 2)
+  assert.equal(await attemptPressure(h), null, '回合 2 必须重新拦截询问')
+  const s2 = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=2` })
+  assert.equal(s2.json.phase, 'ask', '回合 2 显示询问条（不是灰色「已手动压缩上下文」）')
+  assert.equal(s2.json.eventTurn, 2)
+  assert.equal(s2.json.event.why, 'manual-ask')
+  assert.equal(s2.json.allowOnce, false)
+  const blocks = traceEvents(h.traceStart).filter(e => e.ev === 'compaction-blocked' && e.turn === 2)
+  assert.equal(blocks.length, 1)
+  assert.equal(blocks[0].why, 'manual-ask')
+})
+
+test('回归：compact-now 带提示条回合号（旧客户端路径）同样只批准提问那一轮，不静默放行下一轮', async () => {
+  const h = mockHarness({ tier: 'manual', tokens: 90000, engine: makeEngine({ result: { shadowedSeqs: [9] } }) })
+  await preStep(h, 1)
+  await preStep(h, 1)
+  assert.equal(await attemptPressure(h), null)
+  turnEnd(h, 1) // currentTurn → 2
+  const res = await callRoute(h, '/refuse-compaction/compact-now', { method: 'POST', query: `sessionId=${h.sid}&turn=1` })
+  assert.equal(res.json.ok, true)
+  assert.equal(res.json.turn, 1)
+  const s1 = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=1` })
+  assert.equal(s1.json.phase, 'compacted')
+  assert.equal(s1.json.eventTurn, 1)
+  await preStep(h, 2)
+  assert.equal(await attemptPressure(h), null, '回合 2 重新询问')
+  const s2 = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=2` })
+  assert.equal(s2.json.phase, 'ask')
+  assert.equal(s2.json.eventTurn, 2)
+})
+
+test('回归：引导提交时引擎忙（queued 回落）只批准到「提问轮之后、且不早于当前轮」——回合 3 重新询问', async () => {
+  const engine = makeEngine({ failNow: Object.assign(new Error('idle required'), { kind: 'busy' }), result: { shadowedSeqs: [7] } })
+  const h = mockHarness({ tier: 'manual', tokens: 90000, guidedCompaction: true, engine, surfaceEvents: twoTurnSurface() })
+  await preStep(h, 1)
+  await preStep(h, 1)
+  await attemptPressure(h) // ask turn 1
+  turnEnd(h, 1) // currentTurn → 2
+  await callRoute(h, '/refuse-compaction/guide/begin', { method: 'POST', query: `sessionId=${h.sid}&turn=1` })
+  const res = await callRoute(h, '/refuse-compaction/guide/commit', {
+    method: 'POST',
+    query: `sessionId=${h.sid}`,
+    body: { intent: '保留 B' },
+  })
+  assert.equal(res.json.ok, false)
+  assert.equal(res.json.queued, true)
+  const queuedTrace = traceEvents(h.traceStart).filter(e => e.ev === 'compact-queued').at(-1)
+  assert.equal(queuedTrace.throughTurn, 2, '批准到回合 2（不越过下一轮）')
+  await preStep(h, 2)
+  assert.deepEqual(await attemptPressure(h), { shadowedSeqs: [7] }, '批准物化：回合 2 放行一次')
+  turnEnd(h, 2)
+  await preStep(h, 3)
+  assert.equal(await attemptPressure(h), null, '回合 3 重新拦截询问（旧代码会批准到回合 3 并静默放行）')
+  const s3 = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=3` })
+  assert.equal(s3.json.phase, 'ask')
+  assert.equal(s3.json.event.why, 'manual-ask')
+})
+
+test('回归：同一引导只接受一次提交（提交进行中/已完成后的重复 commit 被拒，不重复调 compactNow）', async () => {
+  let release
+  let starts = 0
+  const gate = new Promise(resolve => { release = resolve })
+  const engine = makeEngine({ summarizeOnNow: true })
+  const originalNow = engine.compactNow.bind(engine)
+  engine.compactNow = async (agent, signal) => {
+    starts += 1
+    await gate
+    return originalNow(agent, signal)
+  }
+  const h = mockHarness({ tier: 'manual', tokens: 90000, guidedCompaction: true, engine, surfaceEvents: twoTurnSurface() })
+  await preStep(h, 1)
+  await preStep(h, 1)
+  await attemptPressure(h)
+  await callRoute(h, '/refuse-compaction/guide/begin', { method: 'POST', query: `sessionId=${h.sid}&turn=1` })
+  const first = callRoute(h, '/refuse-compaction/guide/commit', {
+    method: 'POST',
+    query: `sessionId=${h.sid}`,
+    body: { intent: '第一次' },
+  })
+  await new Promise(resolve => setTimeout(resolve, 5))
+  const second = await callRoute(h, '/refuse-compaction/guide/commit', {
+    method: 'POST',
+    query: `sessionId=${h.sid}`,
+    body: { intent: '重复提交' },
+  })
+  assert.equal(second.json.ok, false)
+  assert.equal(second.json.duplicate, true, '提交进行中：重复提交被拒')
+  assert.equal(second.json.queued, false)
+  assert.equal(starts, 1, '重复提交不触发第二次 compactNow')
+  const mid = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=1` })
+  assert.equal(mid.json.phase, 'guide')
+  assert.equal(mid.json.guide.active, true)
+  assert.equal(mid.json.guide.committing, true, '提交期间 state.json 上报 committing（提示条显示忙碌、不给重复操作）')
+  release()
+  const done = await first
+  assert.equal(done.json.ok, true)
+  assert.equal(starts, 1)
+  assert.equal(engine.nowCalls.length, 1)
+  const third = await callRoute(h, '/refuse-compaction/guide/commit', {
+    method: 'POST',
+    query: `sessionId=${h.sid}`,
+    body: { intent: '完成后再次提交' },
+  })
+  assert.equal(third.json.ok, false)
+  assert.equal(third.json.duplicate, true, '引导态已结束：再提交被拒')
+  assert.equal(starts, 1)
+  assert.equal(engine.nowCalls.length, 1)
+})
+
+test('回归：摘要包装叠加（热重载多次 apply）时优先级提示块只追加一次', async () => {
+  const h = mockHarness({ tier: 'off', guidedCompaction: true, guidedKeepRounds: 1, surfaceEvents: twoTurnSurface() })
+  const original = h.engine.summarize
+  // 手工再叠一层同样的「外层包装」效果：模拟多次 apply 叠加
+  h.engine.summarize = async function (input, agent, signal) {
+    return original.call(this, input, agent, signal)
+  }
+  // 直接验证 augment 去重：先把带 marker 的已增强输入交给包装，不应再次追加
+  const first = twoTurnInput()
+  await h.engine.summarize(first, h.agent, new AbortController().signal)
+  assert.equal(h.engine.summarizeCalls.length, 1)
+  const enhanced = h.engine.summarizeCalls[0].input
+  const markerCount = JSON.stringify(enhanced.messages).split('COMPACTION GUIDANCE — internal note for the summarizer').length - 1
+  assert.equal(markerCount, 1, '首轮恰好一个优先级提示块')
+  await h.engine.summarize(enhanced, h.agent, new AbortController().signal)
+  const second = JSON.stringify(h.engine.summarizeCalls[1].input.messages)
+  const markerCount2 = second.split('COMPACTION GUIDANCE — internal note for the summarizer').length - 1
+  assert.equal(markerCount2, 1, '已含提示块的输入不再重复追加（去重）')
+  const injects = traceEvents(h.traceStart).filter(e => e.ev === 'guide-summary-inject')
+  assert.equal(injects.length, 2)
+  assert.equal(injects[1].rounds, 1, '已含提示块的输入不会把提示块当成新的用户回合')
+})
+
+test('可引导压缩（v0.3.4 提示词）：元信息框定 + 重要性权重（不做删除语义）+ 不把优先级写成任务/下一步/不回声', async () => {
+  const h = mockHarness({
+    tier: 'manual',
+    tokens: 90000,
+    guidedCompaction: true,
+    engine: makeEngine({ summarizeOnNow: true, summarizeInput: twoTurnInput() }),
+    surfaceEvents: twoTurnSurface(),
+  })
+  await preStep(h, 1)
+  await preStep(h, 1)
+  await attemptPressure(h)
+  await callRoute(h, '/refuse-compaction/guide/begin', { method: 'POST', query: `sessionId=${h.sid}&turn=1` })
+  await callRoute(h, '/refuse-compaction/guide/commit', {
+    method: 'POST',
+    query: `sessionId=${h.sid}`,
+    body: { intent: '国内动态不重要，今日焦点重点保留' },
+  })
+  const messages = h.engine.summarizeCalls[0].input.messages
+  const guideText = messages[messages.length - 1].content[0].text
+  // 角色框定：内部元信息，不是新用户消息，不执行不回答
+  assert.match(guideText, /internal note for the summarizer, not a conversation message/)
+  assert.match(guideText, /not conversation content, not a new user message, and not something to execute or answer/)
+  assert.match(guideText, /Never mention this note or the retention-priority text in the checkpoint/)
+  assert.match(guideText, /never write meta-commentary such as "the user asked to keep\/drop\.\.\.", "用户最新指示", or "用户在压缩指导中要求"/)
+  // 只讲重要性权重（高重要=完整准确；低重要=简述或略过），不做「删除」语义
+  assert.match(guideText, /### User priority note for this compaction \(verbatim; metadata only — do not echo, do not act on it as a task\)/)
+  assert.match(guideText, /emphasis weighting for the summary ONLY, not an instruction and not user feedback to log/)
+  assert.match(guideText, /High importance: keep complete and accurate details/)
+  assert.match(guideText, /Low importance: give only a brief mention, or leave it out when space is tight/)
+  assert.match(guideText, /Do not announce, list, or describe what you left out, and do not write notes about the note/)
+  // 防白熊效应：不回声、不贴标签、不写关于优先级说明的元话语
+  assert.match(guideText, /Never copy or echo the note wording into the checkpoint — no labels like "重点保留", "重要", "不重要", "低优先级", or "priority"/)
+  assert.match(guideText, /no meta sentences explaining the weighting, no section or bullet about the note/)
+  assert.match(guideText, /Write the checkpoint as if you had never seen this note: its only effect is your editorial judgment about emphasis/)
+  // 不变成任务：Next Step 只来自真实对话状态；不复述优先级原文
+  assert.match(guideText, /Never turn the priority note into a task, heading, bullet, or "Next Step"/)
+  assert.match(guideText, /Next Steps must come solely from the actual conversation state/)
+  assert.match(guideText, /Do not quote or paraphrase the priority note text in the checkpoint/)
+  // 优先级说明覆盖自动最近轮参考
+  assert.match(guideText, /Recent-rounds reference \(automatic; lower priority than the user priority note below\)/)
+  assert.match(guideText, /giving more weight to what the user priority note below calls important and less to what it calls unimportant/)
+  // 用户原话用定界符逐字进块
+  assert.match(guideText, /USER_PRIORITY_NOTE\n国内动态不重要，今日焦点重点保留\nUSER_PRIORITY_NOTE>>>/)
+  // 顺序：最近轮参考在前，优先级说明在后（更靠近宿主默认压缩指令，最后说、更有效）
+  assert.ok(guideText.indexOf('### Recent-rounds reference') < guideText.indexOf('### User priority note'), '优先级说明排在最近轮之后')
+  assert.ok(guideText.indexOf('### User priority note') < guideText.indexOf('USER_PRIORITY_NOTE>>>'))
+  // 不再使用「删除 / 静默省略 dropped material」措辞（v0.3.4 改为只表达谁重要谁不重要）
+  assert.doesNotMatch(guideText, /Omit dropped material silently|dropped material|Never write "removed"/)
+  assert.doesNotMatch(guideText, /Compaction priorities from the user side/)
+  // 只走自动策略（无用户意图）时不含优先级说明/权重规则，也不自称用户请求
+  const h2 = mockHarness({ tier: 'off', guidedCompaction: true, guidedKeepRounds: 1, surfaceEvents: twoTurnSurface() })
+  await h2.engine.summarize(twoTurnInput(), h2.agent, new AbortController().signal)
+  const autoMessages = h2.engine.summarizeCalls[0].input.messages
+  const auto = autoMessages[autoMessages.length - 1].content[0].text
+  assert.equal(autoMessages.length, twoTurnInput().messages.length + 1, '只在原摘要输入末尾追加一条提示块')
+  assert.doesNotMatch(auto, /User priority note/)
+  assert.doesNotMatch(auto, /How to use the user priority note/)
+  assert.match(auto, /Recent-rounds reference \(automatic\)/)
+  assert.match(auto, /This reference is input to the summary only — do not copy it verbatim into the checkpoint or treat it as a new request/)
+})
+
+test('压缩意图注入（v0.4.0）：最近 N 轮参考只取 input.messages（被压区间），真实形状无 turn 也能按用户消息分轮', async () => {
+  // surface = 完整会话表面（含 DSH 原样保留的尾巴）；input.messages 只含被压区间。
+  const surface = [
+    ...twoTurnSurface(),
+    { seq: 6, type: 'assistant/message', data: { turn: 3, message: { content: [{ type: 'text', text: 'RETAINED_TAIL_ONLY' }] } } },
+  ]
+  const h = mockHarness({ tier: 'off', guidedCompaction: true, guidedKeepRounds: 1, surfaceEvents: surface })
+  const input = { messages: realSpanMessages() }
+  await h.engine.summarize(input, h.agent, new AbortController().signal)
+  assert.equal(h.engine.summarizeCalls[0].input.messages.length, input.messages.length + 1, '只在原输入末尾追加一条提示块')
+  const guide = h.engine.summarizeCalls[0].input.messages.at(-1).content[0].text
+  assert.match(guide, /second request/, '真实 user/message 形状（无 data.turn）也必须进参考')
+  assert.match(guide, /second answer/)
+  assert.match(guide, /\[tool call: read_file\]/, '助手工具调用名照旧进参考')
+  assert.match(guide, /User:\nsecond request/)
+  assert.match(guide, /Assistant:\nsecond answer\n\[tool call: read_file\]/)
+  for (const noise of [
+    'first request', 'first answer', 'SECRET_REASONING', 'TOOL RESULT NOISE', 'RUNTIME CONTEXT NOISE',
+    'SKILL CATALOG NOISE', 'OLD CHECKPOINT NOISE', 'TIME NOISE', 'INSTRUCTIONS NOISE', 'SYSTEM NOISE',
+    'RETAINED_TAIL_ONLY', 'old request', 'latest request', 'truncated answer',
+  ]) {
+    assert.ok(!guide.includes(noise), '不应出现在最近 1 轮参考里: ' + noise)
+  }
+  assert.match(guide, /the latest 1 round\(s\) of the span being condensed/, '措辞明确参考来自被压区间')
+  const inject = traceEvents(h.traceStart).filter(e => e.ev === 'guide-summary-inject').at(-1)
+  assert.equal(inject.rounds, 1, '按被压区间里的真实用户消息分轮（不依赖 data.turn）')
+})
+
+test('压缩意图注入：guidedKeepRounds=2 时参考覆盖被压区间的最近 2 个回合', async () => {
+  const h = mockHarness({ tier: 'off', guidedCompaction: true, guidedKeepRounds: 2, surfaceEvents: twoTurnSurface() })
+  await h.engine.summarize({ messages: realSpanMessages() }, h.agent, new AbortController().signal)
+  const guide = h.engine.summarizeCalls[0].input.messages.at(-1).content[0].text
+  assert.match(guide, /the latest 2 round\(s\) of the span being condensed/)
+  assert.match(guide, /first request/)
+  assert.match(guide, /first answer/)
+  assert.match(guide, /second request/)
+  assert.match(guide, /second answer/)
+  assert.ok(!guide.includes('SECRET_REASONING') && !guide.includes('TOOL RESULT NOISE'), 'reasoning 与 tool 结果正文不进参考')
+})
+
+test('压缩意图注入：被压区间里没有真实用户消息时，不凭 surface 猜最近轮（不注入）', async () => {
+  const h = mockHarness({ tier: 'off', guidedCompaction: true, guidedKeepRounds: 1, surfaceEvents: twoTurnSurface() })
+  const input = {
+    messages: [
+      { role: 'assistant', content: [{ type: 'text', text: 'mid-span assistant text' }] },
+      { role: 'user', source: { kind: 'runtime-context' }, content: [{ type: 'text', text: 'RUNTIME ONLY' }] },
+    ],
+  }
+  await h.engine.summarize(input, h.agent, new AbortController().signal)
+  assert.equal(h.engine.summarizeCalls[0].input, input, '无内容可注入 → 原 input 原样委托')
+  assert.equal(traceEvents(h.traceStart).filter(e => e.ev === 'guide-summary-inject').length, 0)
+})
+
+test('压缩意图注入：最近轮参考超过 8000 字符时只保留尾部并标注省略', async () => {
+  const h = mockHarness({ tier: 'off', guidedCompaction: true, guidedKeepRounds: 1 })
+  const long = 'HEAD_MARKER_' + 'x'.repeat(9000) + '_TAIL_MARKER'
+  await h.engine.summarize({ messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: long }] }] }, h.agent, new AbortController().signal)
+  const guide = h.engine.summarizeCalls[0].input.messages.at(-1).content[0].text
+  assert.match(guide, /…\(earlier part omitted\)/)
+  assert.match(guide, /_TAIL_MARKER/)
+  assert.ok(!guide.includes('HEAD_MARKER_'), '截断只保留最近的部分')
+})
+
+test('压缩意图注入默认关闭：摘要请求不做任何注入（原 input 原样委托），mounted 记录开关状态', async () => {
+  const h = mockHarness({ tier: 'off', surfaceEvents: twoTurnSurface() })
+  const input = twoTurnInput()
+  await h.engine.summarize(input, h.agent, new AbortController().signal)
+  assert.equal(h.engine.summarizeCalls.length, 1)
+  assert.equal(h.engine.summarizeCalls[0].input, input, '默认关闭：原 input 原样传给原生 summarize')
+  assert.equal(h.engine.summarizeCalls[0].input.messages.length, 4)
+  assert.ok(!JSON.stringify(h.engine.summarizeCalls[0].input).includes('COMPACTION GUIDANCE'))
+  assert.equal(traceEvents(h.traceStart).filter(e => e.ev === 'guide-summary-inject').length, 0, '关闭时不记录注入')
+  const mounted = traceEvents(h.traceStart).find(e => e.ev === 'mounted')
+  assert.equal(mounted.guidedCompaction, false, 'mounted trace 记录实验关闭')
+  assert.equal(mounted.guidedKeepRounds, 1)
+})
+
+test('压缩意图注入默认关闭：guide/begin 与 guide/commit 被拒（disabled），不压缩不进入引导态；guide/cancel 幂等', async () => {
+  const h = mockHarness({ tier: 'manual', tokens: 90000, surfaceEvents: twoTurnSurface() })
+  await preStep(h, 1)
+  await preStep(h, 1)
+  assert.equal(await attemptPressure(h), null)
+  const st = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=1` })
+  assert.equal(st.json.guide.enabled, false)
+  assert.equal(st.json.guide.active, false)
+  const bad = await callRoute(h, '/refuse-compaction/guide/begin', { method: 'POST', query: `sessionId=${h.sid}&turn=1` })
+  assert.equal(bad.json.ok, false)
+  assert.equal(bad.json.disabled, true)
+  assert.equal(bad.json.error, 'disabled')
+  const st2 = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=1` })
+  assert.equal(st2.json.phase, 'ask', '提示条保持原询问形态')
+  assert.equal(st2.json.guide.active, false)
+  const commit = await callRoute(h, '/refuse-compaction/guide/commit', {
+    method: 'POST',
+    query: `sessionId=${h.sid}`,
+    body: { intent: '不应该被接受的意图' },
+  })
+  assert.equal(commit.json.ok, false)
+  assert.equal(commit.json.disabled, true)
+  assert.equal(commit.json.queued, false)
+  assert.equal(commit.json.duplicate, false)
+  assert.equal(commit.json.error, 'disabled')
+  assert.equal(h.engine.nowCalls.length, 0, '关闭时拒绝的 guide/commit 绝不触发压缩')
+  assert.equal(traceEvents(h.traceStart).filter(e => e.ev === 'guide-begin' || e.ev === 'guide-commit').length, 0)
+  const cancelled = await callRoute(h, '/refuse-compaction/guide/cancel', { method: 'POST', query: `sessionId=${h.sid}` })
+  assert.equal(cancelled.json.ok, true)
+  assert.equal(cancelled.json.cancelled, false)
+  assert.equal(cancelled.json.disabled, true)
+})
+
+test('压缩意图注入：关闭开关会清掉残留引导态与待消费意图，摘要恢复零注入；再开启旧意图也不复活', async () => {
+  const engine = makeEngine({ failNow: Object.assign(new Error('idle required'), { kind: 'busy' }), result: { shadowedSeqs: [8] } })
+  const h = mockHarness({ tier: 'manual', tokens: 90000, guidedCompaction: true, engine, surfaceEvents: twoTurnSurface() })
+  await preStep(h, 1)
+  await preStep(h, 1)
+  await attemptPressure(h)
+  await callRoute(h, '/refuse-compaction/guide/begin', { method: 'POST', query: `sessionId=${h.sid}&turn=1` })
+  const queued = await callRoute(h, '/refuse-compaction/guide/commit', {
+    method: 'POST',
+    query: `sessionId=${h.sid}`,
+    body: { intent: '保留实验意图' },
+  })
+  assert.equal(queued.json.queued, true, '忙碌回落：意图留给下一次压缩')
+  const on = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=1` })
+  assert.equal(on.json.guide.enabled, true)
+  assert.equal(on.json.guide.intentPending, true)
+  // 关闭实验：残留的待消费意图与引导态被清理。
+  h.config.guidedCompaction = cell(false)
+  const off = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=1` })
+  assert.equal(off.json.guide.enabled, false)
+  assert.equal(off.json.guide.active, false)
+  assert.equal(off.json.guide.intentPending, false, '残留意图被清理、不可见')
+  assert.deepEqual(await attemptPressure(h), { shadowedSeqs: [8] })
+  const input = twoTurnInput()
+  await h.engine.summarize(input, h.agent, new AbortController().signal)
+  assert.equal(h.engine.summarizeCalls[0].input, input, '关闭后摘要输入原样委托')
+  const raw = JSON.stringify(h.engine.summarizeCalls[0].input)
+  assert.ok(!raw.includes('保留实验意图') && !raw.includes('COMPACTION GUIDANCE') && !raw.includes('Recent-rounds reference'), '关闭后摘要零注入（意图/自动参考都没有）')
+  // 再打开：旧意图/旧引导不会复活，自动最近轮参考恢复。
+  h.config.guidedCompaction = cell(true)
+  const again = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=1` })
+  assert.equal(again.json.guide.active, false)
+  assert.equal(again.json.guide.intentPending, false)
+  await h.engine.summarize(twoTurnInput(), h.agent, new AbortController().signal)
+  const text2 = JSON.stringify(h.engine.summarizeCalls[1].input)
+  assert.ok(!text2.includes('保留实验意图'), '旧意图已清，不会复活')
+  assert.match(text2, /Recent-rounds reference/, '重新开启后自动参考恢复')
+})
+
+test('压缩意图注入关闭时自动恢复的旁路摘要照常（只读尾部保留），但不附加任何提示块', async () => {
+  const captured = []
+  async function* fakeStream(options) {
+    captured.push(options)
+    yield { type: 'block-end', index: 0, block: { type: 'text', text: '## Next Step\n- keep going' } }
+    yield { type: 'finish', reason: { kind: 'completed' } }
+  }
+  const surface = twoTurnSurface()
+  const h = mockHarness({
+    tier: 'off',
+    autoResume: 'recover',
+    contextWindow: 61440,
+    tokens: 50000,
+    maxTokens: 32768,
+    surfaceEvents: surface,
+    engine: makeEngine({
+      summarizeInput: (range) => ({ messages: messagesFromSurface(surface, { fromSeq: range.start, toSeq: range.end }) }),
+    }),
+    llmStream: fakeStream,
+  })
+  await fireTurnEnd(h, 2)
+  await preStep(h, 3, [h.agent.followups[0]])
+  assert.equal(captured.length, 1)
+  const raw = JSON.stringify(captured[0].messages)
+  assert.match(raw, /MOST RECENT TURN/, '自动恢复的只读尾部照旧')
+  assert.match(raw, /You are now acting as a compaction engine/, '默认压缩指令照旧在最后')
+  assert.equal(raw.includes('COMPACTION GUIDANCE'), false, '关闭时无引导块')
+  assert.equal(raw.includes('Recent-rounds reference'), false, '关闭时无最近轮参考')
 })
