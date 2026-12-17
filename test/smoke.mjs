@@ -19,7 +19,7 @@ import path from 'node:path'
 const TEST_TMP = mkdtempSync(path.join(tmpdir(), 'refuse-compaction-test-'))
 const TRACE_PATH = path.join(TEST_TMP, 'trace.ndjson')
 process.env.DSH_REFUSE_COMPACTION_TRACE = TRACE_PATH
-const { apply, Config } = await import('../lib/index.js')
+const { apply, Config, selectOverflowCandidates, checkOverflowFeasibility, patchEngine } = await import('../lib/index.js')
 
 const BRIDGE = Symbol.for('dsh.exa-distill.bridge')
 
@@ -51,10 +51,11 @@ function cell(value) {
   return { get: () => value }
 }
 
-function makeConfig({ tier = 'off', spareOverflow = false, promptBar = true, guidedCompaction = false, guidedKeepRounds = 1, tierThrows = false, autoResume = 'off', autoResumeMax = 2, autoResumeMinTail = 8192, outputGuard = 'auto', warmup = false, warmupIdleMs = 3000, warmupAwaitMaxMs = 60000, warmupModels = '*', contextAware = false, contextAwareModels = '*', contextAwareTool = true, contextAwareNote, finalDefense = false, finalDefenseModels = '*', finalDefensePercent = 0, finalDefenseTokens = 0, finalDefenseNote } = {}) {
+function makeConfig({ tier = 'off', spareOverflow = false, overflowTakeover = false, promptBar = true, guidedCompaction = false, guidedKeepRounds = 1, tierThrows = false, autoResume = 'off', autoResumeMax = 2, autoResumeMinTail = 8192, outputGuard = 'auto', warmup = false, warmupIdleMs = 3000, warmupAwaitMaxMs = 60000, warmupModels = '*', contextAware = false, contextAwareModels = '*', contextAwareTool = true, contextAwareNote, finalDefense = false, finalDefenseModels = '*', finalDefensePercent = 0, finalDefenseTokens = 0, finalDefenseNote } = {}) {
   return {
     tier: tierThrows ? { get() { throw new Error('cell exploded') } } : cell(tier),
     spareOverflow: cell(spareOverflow),
+    overflowTakeover: cell(overflowTakeover),
     promptBar: cell(promptBar),
     guidedCompaction: cell(guidedCompaction),
     guidedKeepRounds: cell(guidedKeepRounds),
@@ -82,7 +83,7 @@ function makeConfig({ tier = 'off', spareOverflow = false, promptBar = true, gui
  * mock CompactionEngine：记录三方法调用；compactIfNeeded('pressure') 内部
  * this.compactPressure（与 basic 引擎同款内部形态，检验包装幂等）。
  */
-function makeEngine({ result = null, failIfNeeded = false, failNow, failRegion, summarizeOnNow = false, summarizeInput } = {}) {
+function makeEngine({ result = null, failIfNeeded = false, failNow, failRegion, summarizeOnNow = false, summarizeInput, config } = {}) {
   // 摘要输入可注入：默认给一段与两个回合表面无关的 history（不含真实用户回合 → 不会触发最近轮参考）。
   const inputForSummary = (range) => {
     if (typeof summarizeInput === 'function') return summarizeInput(range)
@@ -95,6 +96,9 @@ function makeEngine({ result = null, failIfNeeded = false, failNow, failRegion, 
     regionCalls: [],
     summarizeCalls: [],
     result,
+    // 真实 BasicCompactionEngine 的公开 readonly config（原生摘要 maxTokens 等）；
+    // 不传 = 无 config（插件按保守回退值处理）
+    ...(config === undefined ? {} : { config }),
     async compactIfNeeded(agent, trigger, signal) {
       engine.ifNeededCalls.push({ trigger })
       if (failIfNeeded) throw new Error('boom from original')
@@ -142,8 +146,11 @@ let sessionCounter = 0
 function mockHarness({
   contextWindow = 100000,
   tokens = 0,
+  tokensByNode,
   tier = 'off',
   spareOverflow = false,
+  overflowTakeover = false,
+  pruner,
   promptBar = true,
   guidedCompaction = false,
   guidedKeepRounds = 1,
@@ -202,7 +209,17 @@ function mockHarness({
       },
     }),
     tokenMeter: {
-      measure: (session, header) => ({ totalTokens: tokens }),
+      measure: (session, header) => (tokensByNode === undefined
+        ? { totalTokens: tokens }
+        : {
+            totalTokens: tokens,
+            // 与 surface 对齐的逐节点计价（真实 measure() 的 nodes 形状：seq 一一对应）
+            nodes: tokensByNode.map((nodeTokens, index) => ({
+              seq: surfaceNodes[index],
+              tokens: nodeTokens,
+              heuristicTokens: nodeTokens,
+            })),
+          }),
     },
     llm: {
       resolveModelInfo: async () => ({ context: { contextWindow } }),
@@ -217,6 +234,7 @@ function mockHarness({
     // 宿主连接栅栏（准入测试用）：不传 = 模拟老版 dsh 没有 requestRejection
     ...(fence === undefined ? {} : { connection: fence }),
     get(name) {
+      if (name === 'toolResultPruner' && pruner !== undefined) return pruner
       return name === 'connection' && fence !== undefined ? fence : undefined
     },
     inject(deps, cb) {
@@ -306,7 +324,7 @@ function mockHarness({
       },
     },
   }
-  const config = makeConfig({ tier, spareOverflow, promptBar, guidedCompaction, guidedKeepRounds, tierThrows, autoResume, autoResumeMax, autoResumeMinTail, outputGuard, warmup, warmupIdleMs, warmupAwaitMaxMs, warmupModels, contextAware, contextAwareModels, contextAwareTool, contextAwareNote, finalDefense, finalDefenseModels, finalDefensePercent, finalDefenseTokens, finalDefenseNote })
+  const config = makeConfig({ tier, spareOverflow, overflowTakeover, promptBar, guidedCompaction, guidedKeepRounds, tierThrows, autoResume, autoResumeMax, autoResumeMinTail, outputGuard, warmup, warmupIdleMs, warmupAwaitMaxMs, warmupModels, contextAware, contextAwareModels, contextAwareTool, contextAwareNote, finalDefense, finalDefenseModels, finalDefensePercent, finalDefenseTokens, finalDefenseNote })
   apply(ctx, config)
   // 自动探针：触发一次包装安装（turn=0 → 不记回合、不武装临时窗），
   // 模拟真实时序里 pre-step 先于首次压缩尝试。显式 preStep 调用保持幂等。
@@ -861,7 +879,7 @@ test('state.json v2：现算压力快照（占用/token/窗口/压缩点/生效�
   assert.equal(s.json.occupancy, 162000 / 262144)
 })
 
-test('F2 直读 loader 行：compaction-policy 活配置修正压缩点（用户机 0.75/0 形态）', async () => {
+test('F2 直读 loader 行：compaction-policy 活配置修正压缩点（示例 0.75/0 形态）', async () => {
   const h = mockHarness({ tier: 'off', tokens: 162000, contextWindow: 262144, policyRow: { enabled: true, triggerRatio: 0.75, headroomTokens: 0 } })
   await preStep(h, 1)
   const s = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=1` })
@@ -1494,6 +1512,20 @@ test('输出守门：压到 1024 以下就没有意义 → 跳过，交给溢出
   assert.equal(out.maxTokens, 32768, '不压，保持原值')
   const skip = traceEvents(h.traceStart).find(e => e.ev === 'output-guard-skip')
   assert.equal(skip?.budget, -3096)
+})
+
+test('输出守门：profile 未显式写 outputGuard → 默认开启（0.4.10 真机 75.8% 处 400 的根因）', async () => {
+  const h = mockHarness({
+    tier: 'manual',
+    contextWindow: 100000,
+    tokens: 70000,
+    maxTokens: 32768,
+    policyRow: GUARD_POLICY,
+  })
+  delete h.config.outputGuard // 模拟 profile 里没写：旧代码 === 'auto' 为 false → 守门静默失效
+  const out = await fireRequest(h)
+  assert.equal(out.maxTokens, 100000 - 70000 - 4096, '未显式配置也应按 schema 默认 auto 启用')
+  assert.ok(traceEvents(h.traceStart).some(e => e.ev === 'output-guard'))
 })
 
 test('输出守门：off 档完全不动作', async () => {
@@ -2972,4 +3004,719 @@ test('压缩意图注入关闭时自动恢复的旁路摘要照常（只读尾�
   assert.match(raw, /You are now acting as a compaction engine/, '默认压缩指令照旧在最后')
   assert.equal(raw.includes('COMPACTION GUIDANCE'), false, '关闭时无引导块')
   assert.equal(raw.includes('Recent-rounds reference'), false, '关闭时无最近轮参考')
+})
+
+/* -------------------------------------------------------------------------- */
+/* 17. 回归：溢出恢复被放行并压缩后，旧拦截询问条必须退役                       */
+/* -------------------------------------------------------------------------- */
+
+test('回归：manual 档压力拦截后溢出恢复被放行 → 旧 ask 询问条与 100% 旧占用率立即退役', async () => {
+  const h = mockHarness({ tier: 'manual', tokens: 99996, contextWindow: 100000, engine: makeEngine({ result: { shadowedSeqs: [9] } }) })
+  await preStep(h, 4)
+  assert.equal(await attemptPressure(h), null, '回合 4：压力越线 → 手动询问拦截')
+  const asked = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=4` })
+  assert.equal(asked.json.phase, 'ask')
+  assert.equal(asked.json.eventTurn, 4)
+  assert.deepEqual([asked.json.event.occupancy, asked.json.occupancy], [0.99996, 0.99996])
+  // provider 已确认上下文超限 → 溢出恢复；manual 档默认放行并真的压缩成功
+  assert.deepEqual(await attemptOverflow(h), { shadowedSeqs: [9] }, '溢出恢复放行（引擎真实执行）')
+  const retired = traceEvents(h.traceStart).filter(e => e.ev === 'prompt-event-retired')
+  assert.equal(retired.length, 1)
+  assert.equal(retired[0].reason, 'overflow-allow')
+  assert.equal(retired[0].occupancy, 0.99996)
+  // 压缩后上下文已回落到安全线内：旧询问条不得再出现
+  h.ctx.tokenMeter.measure = () => ({ totalTokens: 40000 })
+  const after = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=4` })
+  assert.equal(after.json.phase, 'none', '旧询问条退役：phase=none')
+  assert.equal(after.json.event, null, '不再供给旧的 manual-ask 事件')
+  assert.equal(after.json.eventTurn, undefined)
+  assert.equal(after.json.occupancy, 0.4, '实时压力快照反映压缩后的真实占用率')
+  assert.equal(after.json.occupancyTokens, 40000)
+  assert.equal(after.json.compactionPoint, 80000)
+  // 连快照也拿不到时（如 header 缺失）：不得回显上一轮的 100%，而是未知(null)
+  const savedHeader = h.session.requestHeader
+  h.session.requestHeader = () => undefined
+  const unknown = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=4` })
+  h.session.requestHeader = savedHeader
+  assert.equal(unknown.json.phase, 'none')
+  assert.equal(unknown.json.occupancy, null, '旧占用率缓存随事件一起过期')
+  // 同回合内真的再次越线并被拦（罕见：压缩后占用又涨回压缩点）→ 重新询问，带新占用率
+  h.ctx.tokenMeter.measure = () => ({ totalTokens: 85000 })
+  assert.equal(await attemptPressure(h), null, '同回合再次越线 → 再次拦截询问')
+  const sameTurn = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=4` })
+  assert.equal(sameTurn.json.phase, 'ask', '新询问条重新出现（没有被 refusedTurn 记忆吞成静默拦截）')
+  assert.equal(sameTurn.json.event.why, 'manual-ask')
+  assert.equal(sameTurn.json.event.occupancy, 0.85, '新事件记录的是当前占用率')
+  assert.equal(sameTurn.json.occupancy, 0.85)
+  turnEnd(h, 4)
+  // 若引擎后来真的又越线并被拦：重新给出带新占用率的新询问条，而不是静默吞掉
+  await preStep(h, 5)
+  assert.equal(await attemptPressure(h), null, '再次越线 → 重新询问')
+  const reAsk = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=5` })
+  assert.equal(reAsk.json.phase, 'ask')
+  assert.equal(reAsk.json.eventTurn, 5)
+  assert.equal(reAsk.json.event.why, 'manual-ask')
+  assert.equal(reAsk.json.event.occupancy, 0.85)
+  assert.equal(reAsk.json.occupancy, 0.85)
+})
+
+test('回归：溢出恢复放行但引擎未产出压缩（如 prune 已降到压缩点下）→ 旧压力询问条同样退役', async () => {
+  const h = mockHarness({ tier: 'manual', tokens: 90000, contextWindow: 100000, engine: makeEngine({ result: null }) })
+  await preStep(h, 1)
+  assert.equal(await attemptPressure(h), null)
+  assert.equal((await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=1` })).json.phase, 'ask')
+  assert.equal(await attemptOverflow(h), null, '溢出放行：原始方法被调用，返回 null（未压）')
+  const s = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=1` })
+  assert.equal(s.json.phase, 'none', '没有拦截到这次溢出恢复 → 不再显示拦截询问条')
+  assert.equal(s.json.event, null)
+  assert.ok(traceEvents(h.traceStart).some(e => e.ev === 'prompt-event-retired' && e.reason === 'overflow-allow'))
+})
+
+test('回归：forbid 档真正拦下溢出恢复（未放行）→ 拦截提示条保留', async () => {
+  const h = mockHarness({ tier: 'forbid', tokens: 90000, contextWindow: 100000 })
+  await preStep(h, 1)
+  assert.equal(await attemptOverflow(h), null, 'forbid 拦下溢出（未放行）')
+  const s = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=1` })
+  assert.equal(s.json.phase, 'blocked')
+  assert.equal(s.json.event.why, 'forbid-overflow')
+  assert.equal(s.json.eventTurn, 1)
+  assert.ok(traceEvents(h.traceStart).some(e => e.ev === 'compaction-blocked' && e.why === 'forbid-overflow'))
+})
+
+test('回归：任意路径压缩成功落地（compaction/end 无 error）→ 旧待处理拦截事件退役', async () => {
+  const h = mockHarness({ tier: 'manual', tokens: 90000, contextWindow: 100000 })
+  await preStep(h, 1)
+  assert.equal(await attemptPressure(h), null)
+  assert.equal((await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=1` })).json.phase, 'ask')
+  await fireCompactionEnd(h) // 成功压缩（无 error）
+  h.ctx.tokenMeter.measure = () => ({ totalTokens: 30000 })
+  const s = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=1` })
+  assert.equal(s.json.phase, 'none')
+  assert.equal(s.json.event, null)
+  assert.equal(s.json.occupancy, 0.3, '占用率取压缩后的实时快照')
+  assert.ok(traceEvents(h.traceStart).some(e => e.ev === 'prompt-event-retired' && e.reason === 'compaction-end'))
+  // 失败的 compaction/end（带 error）不退役：拦截仍成立
+  const h2 = mockHarness({ tier: 'manual', tokens: 90000, contextWindow: 100000 })
+  await preStep(h2, 1)
+  assert.equal(await attemptPressure(h2), null)
+  await fireCompactionEnd(h2, { error: 'summarize failed' })
+  const s2 = await callRoute(h2, '/refuse-compaction/state.json', { query: `sessionId=${h2.sid}&turn=1` })
+  assert.equal(s2.json.phase, 'ask', '压缩失败 → 旧拦截条保留')
+  assert.ok(!traceEvents(h2.traceStart).some(e => e.ev === 'prompt-event-retired'))
+})
+
+test('回归：calm 态事件（已允许/已手动压缩/自动恢复）不被退役；新对话无事件', async () => {
+  const h = mockHarness({ tier: 'manual', tokens: 90000, contextWindow: 100000 })
+  await preStep(h, 1)
+  assert.equal(await attemptPressure(h), null)
+  // 手动点「立即压缩」→ compacted 灰条（用户要求保留的历史动作状态）
+  const compacted = await callRoute(h, '/refuse-compaction/compact-now', { method: 'POST', query: `sessionId=${h.sid}&turn=1` })
+  assert.equal(compacted.json.ok, true)
+  assert.equal((await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=1` })).json.phase, 'compacted')
+  // 之后 session/event compaction/end: 不误删已有的 calm 态
+  await fireCompactionEnd(h)
+  const s = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=1` })
+  assert.equal(s.json.phase, 'compacted', 'calm 态的 compacted 事件不被退役')
+  assert.equal(s.json.event.kind, 'compacted')
+  // 再触发一次溢出放行也不误删 calm 态
+  await attemptOverflow(h)
+  assert.equal((await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=1` })).json.phase, 'compacted')
+  // 新对话/从未拦截过的会话：没有任何残留提示
+  const fresh = mockHarness({ tier: 'manual', tokens: 30000, contextWindow: 100000 })
+  await preStep(fresh, 1)
+  await attemptOverflow(fresh)
+  const sFresh = await callRoute(fresh, '/refuse-compaction/state.json', { query: `sessionId=${fresh.sid}&turn=1` })
+  assert.equal(sFresh.json.phase, 'none')
+  assert.equal(sFresh.json.event, null)
+  assert.equal(sFresh.json.occupancy, 0.3)
+})
+
+/* -------------------------------------------------------------------------- */
+/* 18. 溢出接管（overflowTakeover，默认关闭）                                   */
+/* -------------------------------------------------------------------------- */
+
+/** 接管测试表面：系统头 + 两个完整轮（user+assistant；assistant 带 source 路由）。 */
+function takeoverSurface() {
+  return [
+    { seq: 1, type: 'system/message', data: { turn: 0, message: { role: 'system', content: [{ type: 'text', text: 'sys' }] } } },
+    { seq: 2, type: 'user/message', data: { turn: 1, message: { role: 'user', content: [{ type: 'text', text: 'u1' }] } } },
+    { seq: 3, type: 'assistant/message', data: { turn: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'a1' }], source: { provider: 'test-provider', model: 'test-model' } } } },
+    { seq: 4, type: 'user/message', data: { turn: 2, message: { role: 'user', content: [{ type: 'text', text: 'u2' }] } } },
+    { seq: 5, type: 'assistant/message', data: { turn: 2, message: { role: 'assistant', content: [{ type: 'text', text: 'a2' }], source: { provider: 'test-provider', model: 'test-model' } } } },
+  ]
+}
+
+/** 接管摘要旁路专用流：捕获 stream options，吐一个文本块 + usage + finish（满足 summarizeTakeover 的文本校验）。 */
+function makeTakeoverStream(sink) {
+  return async function* (options) {
+    sink.push(options)
+    yield { type: 'block-end', block: { type: 'text', text: 'takeover-summary' } }
+    yield { type: 'usage', usage: { inputTokens: 100, outputTokens: 10 } }
+    yield { type: 'finish', reason: { kind: 'completed' } }
+  }
+}
+
+/** 纯函数测试用的假会话（surface + eventAt）。 */
+function fakeSurfaceSession(surface) {
+  const eventLog = new Map()
+  const nodes = []
+  for (const entry of surface) {
+    eventLog.set(entry.seq, entry)
+    nodes.push(entry.seq)
+  }
+  return { surface: { nodes }, eventAt: (seq) => eventLog.get(seq) }
+}
+
+test('接管候选选择：k 递增、完整轮边界优先、轮内步边界其次、k=0 最后兜底、按 c 去重', () => {
+  const plan = selectOverflowCandidates(fakeSurfaceSession(takeoverSurface()))
+  assert.ok(plan)
+  assert.equal(plan.firstIdx, 1)
+  assert.deepEqual(plan.candidates, [
+    { c: 3, keepRounds: 1 }, // 保留最近 1 轮（seq4,5）→ 压 seq2,3
+    { c: 4, keepRounds: 1 }, // 轮 2 内部步边界（只保留 seq5）
+    { c: 2, keepRounds: 2 }, // k=2 完整轮边界在系统头处无效 → 轮 1 内部步边界
+    { c: 5, keepRounds: 0 }, // k=0 兜底：整段可压历史
+  ])
+})
+
+test('接管候选选择：绝不切开 tool-call/result（不平衡切点被跳过）', () => {
+  const surface = [
+    { seq: 1, type: 'system/message', data: { turn: 0 } },
+    { seq: 2, type: 'assistant/message', data: { turn: 1, message: { role: 'assistant', content: [{ type: 'tool-call', id: 't1', name: 'x' }] } } },
+    { seq: 3, type: 'tool/result', data: { turn: 1 } },
+    { seq: 4, type: 'user/message', data: { turn: 2 } },
+    { seq: 5, type: 'assistant/message', data: { turn: 2 } },
+  ]
+  const plan = selectOverflowCandidates(fakeSurfaceSession(surface))
+  assert.ok(plan)
+  const cs = plan.candidates.map(candidate => candidate.c)
+  assert.equal(cs.includes(2), false, '切点 2 会切开 tool-call/result 对')
+  assert.deepEqual(cs, [3, 4, 5])
+})
+
+test('接管候选选择：表面太短/不可读 → null', () => {
+  assert.equal(selectOverflowCandidates(fakeSurfaceSession([
+    { seq: 1, type: 'system/message', data: { turn: 0 } },
+  ])), null)
+  assert.equal(selectOverflowCandidates({ surface: { nodes: null }, eventAt: () => undefined }), null)
+})
+
+test('接管候选：尾部 user/message 无 data.turn 仍能分出 pending 轮与更早回合（真实 7b887efe 回归）', () => {
+  // 真实溢出时尾部是 user/message（无 data.turn）：assistant 回复还没产生，400 先到了。
+  // 旧实现从尾部一遇 !Number.isFinite(turn) 就 break → groups=[] → 只剩 k=0 候选（7b887efe 的 candidateCount=1）。
+  const tail = [
+    { seq: 1, type: 'system/message', data: { turn: 0 } },
+    { seq: 2, type: 'user/message', data: {} },
+    { seq: 3, type: 'assistant/message', data: { turn: 1, message: { content: [] } } },
+    { seq: 4, type: 'user/message', data: {} },
+    { seq: 5, type: 'assistant/message', data: { turn: 2, message: { content: [] } } },
+    { seq: 6, type: 'user/message', data: {} },
+    { seq: 7, type: 'user/message', data: {} },
+  ]
+  const plan = selectOverflowCandidates(fakeSurfaceSession(tail))
+  assert.ok(plan)
+  assert.deepEqual(plan.candidates, [
+    { c: 5, keepRounds: 1 }, // pending：尾部 user/message 组（seq6,7）
+    { c: 6, keepRounds: 1 },
+    { c: 3, keepRounds: 2 }, // 完整轮 2（含回合开头的 user seq4）
+    { c: 4, keepRounds: 2 },
+    { c: 2, keepRounds: 3 }, // 完整轮 1（含 user seq2）
+    { c: 7, keepRounds: 0 },
+  ])
+})
+
+test('接管可行性：三条件全过 → ok；b/c 各自失败；窗口/预算缺失 → 不可行；原生 maxTokens 作上界', () => {
+  const base = { rangeTokens: 10000, keptTokens: 5000, totalTokens: 16000, summaryWindow: 100000, requestBudget: 80000, nativeSummaryMax: null }
+  const ok = checkOverflowFeasibility(base)
+  assert.equal(ok.ok, true)
+  assert.equal(ok.readings.summaryInput, 16000 - 5000 + 256, '摘要输入 ≈ totalTokens − 保留尾 + 指令估算（头/工具已含在 totalTokens）')
+  assert.equal(ok.readings.summaryEstimate, Math.ceil(10000 * 0.25) + 256)
+  const b = checkOverflowFeasibility({ ...base, summaryWindow: 10000 })
+  assert.equal(b.ok, false)
+  assert.deepEqual(b.reasons, ['summary-input-overflow'])
+  const c = checkOverflowFeasibility({ ...base, requestBudget: 5000 })
+  assert.equal(c.ok, false)
+  assert.deepEqual(c.reasons, ['compacted-request-overflow'])
+  assert.deepEqual(checkOverflowFeasibility({ ...base, summaryWindow: null }).reasons, ['summary-window-unresolved'])
+  assert.deepEqual(checkOverflowFeasibility({ ...base, requestBudget: null }).reasons, ['request-budget-unresolved'])
+  // 一致性约束下放大 totalTokens/窗口（totalTokens 含头/工具，须 ≥ range+kept）
+  const capped = checkOverflowFeasibility({ ...base, rangeTokens: 100000, totalTokens: 160000, summaryWindow: 300000, nativeSummaryMax: 1000 })
+  assert.equal(capped.ok, true, '原生输出上界压缩预估 → 条件 c 不会因区间全量而恒假')
+  assert.equal(capped.readings.summaryEstimate, 1000)
+  assert.equal(capped.readings.summaryReserve, 1000)
+})
+
+test('接管可行性一致性校验：range+kept ≤ totalTokens；超界 → readings-invalid', () => {
+  // capped 场景放大 totalTokens/窗口以满足一致性（totalTokens 含头/工具），保留上界语义：
+  // 无原生上界时启发预估 25256 → postTokens 60000+25256+1024 > 80000，上界确实在起作用。
+  const capped = checkOverflowFeasibility({ rangeTokens: 100000, keptTokens: 5000, totalTokens: 160000, summaryWindow: 300000, requestBudget: 80000, nativeSummaryMax: 1000 })
+  assert.equal(capped.ok, true)
+  assert.equal(capped.readings.summaryEstimate, 1000)
+  const uncapped = checkOverflowFeasibility({ rangeTokens: 100000, keptTokens: 5000, totalTokens: 160000, summaryWindow: 300000, requestBudget: 80000, nativeSummaryMax: null })
+  assert.equal(uncapped.ok, false)
+  assert.ok(uncapped.reasons.includes('compacted-request-overflow'))
+  // 读数自相矛盾：12000 + 5000 > 16000
+  const inconsistent = checkOverflowFeasibility({ rangeTokens: 12000, keptTokens: 5000, totalTokens: 16000, summaryWindow: 100000, requestBudget: 80000, nativeSummaryMax: null })
+  assert.equal(inconsistent.ok, false)
+  assert.deepEqual(inconsistent.reasons, ['readings-invalid'])
+})
+
+test('接管可行性条件 c 回归：postTokens 以 totalTokens 为基（头/工具差额计入），旧近似公式不再放行', () => {
+  // totalTokens(30000) 比 keptTokens(5000)+rangeTokens(10000) 多出 15000（系统头 + 工具差额）。
+  // 旧近似 postTokens ≈ keptTokens + 摘要预估 = 7756（+margin 8780 ≤ 20000）会放行；
+  // 新公式 postTokens = totalTokens − rangeTokens + 摘要预估 = 30000 − 10000 + 2756 = 22756，
+  // +1024 = 23780 > 20000 → 不可行。
+  const v = checkOverflowFeasibility({ rangeTokens: 10000, keptTokens: 5000, totalTokens: 30000, summaryWindow: 100000, requestBudget: 20000, nativeSummaryMax: null })
+  assert.equal(v.ok, false)
+  assert.deepEqual(v.reasons, ['compacted-request-overflow'])
+  assert.equal(v.readings.postTokens, 22756)
+})
+
+test('接管默认关闭：溢出行为与现状逐字一致（原生透传，无接管痕迹）', async () => {
+  const h = mockHarness({
+    tier: 'off', tokens: 95100, tokensByNode: [100, 20000, 25000, 20000, 25000],
+    surfaceEvents: takeoverSurface(), overflowTakeover: false,
+  })
+  await preStep(h, 1)
+  const result = await attemptOverflow(h)
+  assert.equal(result, null, '原生原方法被调用（返回 null）；接管不介入')
+  assert.deepEqual(h.engine.ifNeededCalls.map(call => call.trigger), ['context-overflow'])
+  assert.equal(h.engine.regionCalls.length, 0)
+  assert.equal(traceEvents(h.traceStart).some(e => e.ev === 'overflow-takeover'), false)
+})
+
+test('接管可行：不剪枝 → 只压旧段 → 最近 1 轮原样保留，返回非空结果；同回合不再压', async () => {
+  const pruned = []
+  const streamCalls = []
+  async function* fakeStream(options) { streamCalls.push(options); yield { type: 'block-end', block: { type: 'text', text: 'takeover-summary' } }; yield { type: 'finish', reason: { kind: 'completed' } } }
+  const h = mockHarness({
+    tier: 'off',
+    overflowTakeover: true,
+    contextWindow: 100000,
+    tokens: 95100,
+    tokensByNode: [100, 20000, 25000, 20000, 25000],
+    surfaceEvents: takeoverSurface(),
+    pruner: { pruneSession: (session) => { pruned.push(session) } },
+    llmStream: fakeStream,
+  })
+  await preStep(h, 1)
+  const result = await attemptOverflow(h)
+  assert.ok(result, '返回非空结果（原生 request-error 门控据 replaceGeneration 前进授予重试）')
+  assert.deepEqual(result.shadowedSeqs, [2, 3], '只压旧段（turn 2 之前的 seq2,3）')
+  assert.deepEqual(h.engine.regionCalls, [{ start: 2, end: 3 }], 'k=1 完整轮边界：压 [firstIdx, c-1]')
+  assert.equal(pruned.length, 0, '接管路径不剪枝（最大化前缀缓存；回落原生才由 native 剪枝）')
+  assert.equal(streamCalls.length, 1, '接管摘要走专用旁路（前缀 + 指令，无尾部）')
+  const summaryOpts = streamCalls[0]
+  assert.equal(summaryOpts.purpose, 'compaction')
+  assert.match(summaryOpts.messages.at(-1).content[0].text, /CONTEXT CHECKPOINT COMPACTION/)
+  assert.equal(h.engine.summarizeCalls.length, 0, '不走引擎自带 summarize')
+  const ev = traceEvents(h.traceStart).find(e => e.ev === 'overflow-takeover')
+  assert.ok(ev)
+  assert.equal(ev.keepRounds, 1)
+  assert.equal(ev.start, 2)
+  assert.equal(ev.end, 3)
+  // 同回合：resumeJustCompactedTurn 同语义标记 → 引擎自动压缩本回合不再动手
+  assert.equal(await attemptOverflow(h), null, '接管成功后同回合 compactIfNeeded 被 justRecovered 挡住')
+  assert.ok(traceEvents(h.traceStart).some(e => e.ev === 'resume-hold'))
+})
+
+test('接管不可行 + 非 forbid 档 → 委托原生溢出恢复', async () => {
+  // 窗口 20000、预算 16000、totalTokens 35000：所有候选的摘要输入都超窗（条件 b）
+  const h = mockHarness({
+    tier: 'temporary',
+    overflowTakeover: true,
+    contextWindow: 20000,
+    tokens: 35000,
+    tokensByNode: [50, 4000, 14000, 100, 100],
+    surfaceEvents: takeoverSurface(),
+  })
+  await preStep(h, 1)
+  const result = await attemptOverflow(h)
+  assert.deepEqual(h.engine.regionCalls, [], '不可行 → 不做接管压缩')
+  assert.deepEqual(h.engine.ifNeededCalls.map(call => call.trigger), ['context-overflow'], '委托原生')
+  assert.equal(result, null, '原生返回 null')
+  const ev = traceEvents(h.traceStart).find(e => e.ev === 'overflow-takeover-infeasible')
+  assert.ok(ev)
+  assert.equal(ev.tier, 'temporary')
+})
+
+test('接管不可行 + forbid 档（spareOverflow 开启）→ 拦截（不调 native）', async () => {
+  const h = mockHarness({
+    tier: 'forbid',
+    spareOverflow: true,
+    overflowTakeover: true,
+    contextWindow: 20000,
+    tokens: 35000,
+    tokensByNode: [50, 4000, 14000, 100, 100],
+    surfaceEvents: takeoverSurface(),
+  })
+  await preStep(h, 1)
+  const result = await attemptOverflow(h)
+  assert.equal(result, null)
+  assert.deepEqual(h.engine.ifNeededCalls, [], 'forbid 回落 = 拦截，不调 native')
+  assert.deepEqual(h.engine.regionCalls, [])
+  assert.ok(traceEvents(h.traceStart).some(e => e.ev === 'overflow-takeover-infeasible' && e.tier === 'forbid'))
+  assert.ok(traceEvents(h.traceStart).some(e => e.ev === 'compaction-blocked' && e.why === 'takeover-infeasible'))
+})
+
+test('接管异常（compactRegion 抛错）→ D3 降级：委托原生，绝不向调用方抛错', async () => {
+  const h = mockHarness({
+    tier: 'off',
+    overflowTakeover: true,
+    contextWindow: 100000,
+    tokens: 95100,
+    tokensByNode: [100, 20000, 25000, 20000, 25000],
+    surfaceEvents: takeoverSurface(),
+    engine: makeEngine({ failRegion: new Error('summary overflowed'), result: null }),
+  })
+  await preStep(h, 1)
+  const result = await attemptOverflow(h) // 不得抛错
+  assert.equal(result, null)
+  assert.deepEqual(h.engine.regionCalls.map(call => [call.start, call.end]), [[2, 3]], '尝试过接管压缩')
+  assert.deepEqual(h.engine.ifNeededCalls.map(call => call.trigger), ['context-overflow'], '降级为委托原生')
+  assert.ok(traceEvents(h.traceStart).some(e => e.ev === 'overflow-takeover-error' && e.fallback === 'native'))
+})
+
+test('接管窗口解析失败（resolveModelInfo 抛错）→ 不可行回落（非 forbid → 原生）', async () => {
+  const h = mockHarness({
+    tier: 'off',
+    overflowTakeover: true,
+    tokens: 95100,
+    tokensByNode: [100, 20000, 25000, 20000, 25000],
+    surfaceEvents: takeoverSurface(),
+  })
+  h.ctx.llm.resolveModelInfo = async () => { throw new Error('adapter down') }
+  await preStep(h, 1)
+  const result = await attemptOverflow(h)
+  assert.equal(result, null)
+  assert.deepEqual(h.engine.regionCalls, [])
+  assert.deepEqual(h.engine.ifNeededCalls.map(call => call.trigger), ['context-overflow'])
+  assert.ok(traceEvents(h.traceStart).some(e => e.ev === 'overflow-takeover-infeasible' && e.why === 'window-unresolved'))
+})
+
+test('接管摘要路由：engine.config.summarizationProvider/Model 优先（原生同形）', async () => {
+  const h = mockHarness({
+    tier: 'off',
+    overflowTakeover: true,
+    contextWindow: 100000,
+    tokens: 95100,
+    tokensByNode: [100, 20000, 25000, 20000, 25000],
+    surfaceEvents: takeoverSurface(),
+    engine: makeEngine({ config: { summarizationProvider: 'sum-provider', summarizationModel: 'sum-model', maxTokens: 4096 } }),
+    llmStream: makeTakeoverStream([]),
+  })
+  const seen = []
+  h.ctx.llm.resolveModelInfo = async (provider, model) => {
+    seen.push(provider + '/' + model)
+    return { context: { contextWindow: 100000 } }
+  }
+  await preStep(h, 1)
+  await attemptOverflow(h)
+  assert.ok(seen.includes('sum-provider/sum-model'), '摘要窗口按配置的摘要路由解析')
+  assert.ok(seen.includes('test-provider/test-model'), '压缩后请求按请求头路由解析')
+  assert.deepEqual(h.engine.regionCalls, [{ start: 2, end: 3 }])
+})
+
+test('接管预算口径：policy 行收紧预算 → 退到轮内步边界（保留更少）', async () => {
+  // policy 行 triggerRatio 0.5 → 预算 = min(0.5W, W−reserved−headroom) = 50000。
+  // c=3（保留整轮 2，区间 45000）：预估 11506 + 45000 + 1024 = 57530 > 50000 不可行；
+  // c=4（只保留轮 2 的尾部 seq5，区间 65000）：预估 16506 + 25000 + 1024 = 42530 ≤ 50000 可行 → 压 [seq2,seq4]。
+  const h = mockHarness({
+    tier: 'off',
+    overflowTakeover: true,
+    contextWindow: 100000,
+    tokens: 95100,
+    tokensByNode: [100, 20000, 25000, 20000, 25000],
+    surfaceEvents: takeoverSurface(),
+    policyRow: { enabled: true, routes: '*', triggerRatio: 0.5, headroomTokens: 1000 },
+    llmStream: makeTakeoverStream([]),
+  })
+  await preStep(h, 1)
+  await attemptOverflow(h)
+  assert.deepEqual(h.engine.regionCalls, [{ start: 2, end: 4 }], '退到轮内步边界')
+  const ev = traceEvents(h.traceStart).find(e => e.ev === 'overflow-takeover')
+  assert.ok(ev)
+  assert.equal(ev.keepRounds, 1)
+  assert.equal(ev.end, 4)
+})
+
+test('接管测量-表面不对齐 → 不可行回落（原生同款校验）', async () => {
+  const h = mockHarness({
+    tier: 'off',
+    overflowTakeover: true,
+    tokens: 95100,
+    surfaceEvents: takeoverSurface(), // 不给 tokensByNode → measure 无 nodes
+  })
+  await preStep(h, 1)
+  await attemptOverflow(h)
+  assert.deepEqual(h.engine.regionCalls, [])
+  assert.ok(traceEvents(h.traceStart).some(e => e.ev === 'overflow-takeover-infeasible' && e.why === 'measure-mismatch'))
+})
+
+test('state.json：接管成功后 overflowTakeover.enabled/last 可见，takeover 提示条事件可读', async () => {
+  async function* fakeStream(options) { yield { type: 'block-end', block: { type: 'text', text: 'takeover-summary' } }; yield { type: 'finish', reason: { kind: 'completed' } } }
+  const h = mockHarness({
+    tier: 'off',
+    overflowTakeover: true,
+    contextWindow: 100000,
+    tokens: 95100,
+    tokensByNode: [100, 20000, 25000, 20000, 25000],
+    surfaceEvents: takeoverSurface(),
+    llmStream: fakeStream,
+  })
+  await preStep(h, 1)
+  await attemptOverflow(h)
+  const s = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=1` })
+  const ot = s.json.overflowTakeover
+  assert.ok(ot, 'state.json 带 overflowTakeover 观测块')
+  assert.equal(ot.enabled, true)
+  assert.equal(ot.last.outcome, 'success')
+  assert.equal(ot.last.keepRounds, 1)
+  assert.equal(ot.last.start, 2)
+  assert.equal(ot.last.end, 3)
+  assert.ok(Number.isFinite(ot.last.elapsedMs), '成功记录带耗时')
+  // 提示条：takeover 相位事件可被客户端读到（phase/keepRounds 落 state.json）
+  assert.equal(s.json.phase, 'takeover')
+  assert.equal(s.json.event.keepRounds, 1)
+})
+
+test('state.json：接管关闭时 enabled=false 且 last=null；不可行时 last.outcome=infeasible', async () => {
+  const hOff = mockHarness({
+    tier: 'off', overflowTakeover: false,
+    tokens: 95100, tokensByNode: [100, 20000, 25000, 20000, 25000],
+    surfaceEvents: takeoverSurface(),
+  })
+  await preStep(hOff, 1)
+  const sOff = await callRoute(hOff, '/refuse-compaction/state.json', { query: `sessionId=${hOff.sid}&turn=1` })
+  assert.equal(sOff.json.overflowTakeover.enabled, false)
+  assert.equal(sOff.json.overflowTakeover.last, null)
+
+  const hBad = mockHarness({
+    tier: 'temporary', overflowTakeover: true,
+    contextWindow: 20000, tokens: 35000,
+    tokensByNode: [50, 4000, 14000, 100, 100],
+    surfaceEvents: takeoverSurface(),
+  })
+  await preStep(hBad, 1)
+  await attemptOverflow(hBad)
+  const sBad = await callRoute(hBad, '/refuse-compaction/state.json', { query: `sessionId=${hBad.sid}&turn=1` })
+  assert.equal(sBad.json.overflowTakeover.enabled, true)
+  assert.equal(sBad.json.overflowTakeover.last.outcome, 'infeasible')
+})
+
+test('接管守卫：totalTokens 非法（NaN/缺失）→ total-tokens-invalid 不可行回落，不调 compactRegion', async () => {
+  // NaN：节点对齐但 totalTokens 非法（tokens: NaN 直通 measure）
+  const hNaN = mockHarness({
+    tier: 'off',
+    overflowTakeover: true,
+    contextWindow: 100000,
+    tokens: NaN,
+    tokensByNode: [100, 20000, 25000, 20000, 25000],
+    surfaceEvents: takeoverSurface(),
+  })
+  await preStep(hNaN, 1)
+  const resultNaN = await attemptOverflow(hNaN)
+  assert.equal(resultNaN, null, 'off 档 → 委托原生（原生返回 null）')
+  assert.deepEqual(hNaN.engine.regionCalls, [], '不做接管压缩')
+  assert.deepEqual(hNaN.engine.ifNeededCalls.map(call => call.trigger), ['context-overflow'], '委托原生溢出恢复')
+  assert.ok(traceEvents(hNaN.traceStart).some(e => e.ev === 'overflow-takeover-infeasible' && e.why === 'total-tokens-invalid'))
+  const sNaN = await callRoute(hNaN, '/refuse-compaction/state.json', { query: `sessionId=${hNaN.sid}&turn=1` })
+  assert.equal(sNaN.json.overflowTakeover.last.why, 'total-tokens-invalid')
+
+  // 缺失（undefined）：同上
+  const hUndef = mockHarness({
+    tier: 'off',
+    overflowTakeover: true,
+    contextWindow: 100000,
+    tokensByNode: [100, 20000, 25000, 20000, 25000],
+    surfaceEvents: takeoverSurface(),
+  })
+  hUndef.ctx.tokenMeter.measure = () => ({
+    totalTokens: undefined,
+    nodes: [100, 20000, 25000, 20000, 25000].map((tk, index) => ({ seq: index + 1, tokens: tk, heuristicTokens: tk })),
+  })
+  await preStep(hUndef, 1)
+  await attemptOverflow(hUndef)
+  assert.deepEqual(hUndef.engine.regionCalls, [])
+  assert.ok(traceEvents(hUndef.traceStart).some(e => e.ev === 'overflow-takeover-infeasible' && e.why === 'total-tokens-invalid'))
+
+  // forbid 档 + spareOverflow：不可行 → 拦截（不调 native）
+  const hForbid = mockHarness({
+    tier: 'forbid',
+    spareOverflow: true,
+    overflowTakeover: true,
+    contextWindow: 100000,
+    tokens: NaN,
+    tokensByNode: [100, 20000, 25000, 20000, 25000],
+    surfaceEvents: takeoverSurface(),
+  })
+  await preStep(hForbid, 1)
+  await attemptOverflow(hForbid)
+  assert.deepEqual(hForbid.engine.regionCalls, [])
+  assert.deepEqual(hForbid.engine.ifNeededCalls, [], 'forbid 回落 = 拦截，不调 native')
+  assert.ok(traceEvents(hForbid.traceStart).some(e => e.ev === 'compaction-blocked' && e.why === 'takeover-infeasible'))
+})
+
+test('接管可行性条件 b：输出上限不全额计入，但保留最低 4096 摘要输出余量（0.4.9）', () => {
+  // input = 16000−5000+256 = 11256
+  // 窗口 17000：11256+1024（余量）+4096（最低输出）= 16376 ≤ 17000 → 可行（旧公式加完整 4096 reserve 会不可行）。
+  const v = checkOverflowFeasibility({ rangeTokens: 10000, keptTokens: 5000, totalTokens: 16000, summaryWindow: 17000, requestBudget: 80000, nativeSummaryMax: 65536 })
+  assert.equal(v.ok, true)
+  assert.equal(v.readings.summaryReserve, 65536, 'reserve 读数保留仅作观测')
+  assert.equal(v.readings.summaryOutputFloor, 4096, '只按最低输出余量计，不按完整 maxTokens 计')
+  // 窗口 12500：11256+1024+4096 = 16376 > 12500 → 只剩几十/几百 token 给摘要 → 不可行。
+  // （0.4.8 真机：summaryInput≈198.7k 时 max_completion_tokens 被夹到 1 → finish=max-tokens，摘要截断）
+  const tight = checkOverflowFeasibility({ rangeTokens: 10000, keptTokens: 5000, totalTokens: 16000, summaryWindow: 12500, requestBudget: 80000, nativeSummaryMax: 4096 })
+  assert.equal(tight.ok, false)
+  assert.deepEqual(tight.reasons, ['summary-input-overflow'])
+  assert.equal(tight.readings.summaryOutputFloor, 4096)
+  // 原生 maxTokens 比最低余量还小时，按原生上限计
+  const small = checkOverflowFeasibility({ rangeTokens: 10000, keptTokens: 5000, totalTokens: 16000, summaryWindow: 17000, requestBudget: 80000, nativeSummaryMax: 1000 })
+  assert.equal(small.readings.summaryOutputFloor, 1000)
+})
+
+test('接管不剪枝：剪枝器可用时接管成功路径也不调用它（最大化前缀缓存）', async () => {
+  const pruned = []
+  const pruner = { pruneSession: (session) => { pruned.push(session) } }
+  const streamCalls = []
+  const h = mockHarness({
+    tier: 'off', overflowTakeover: true, contextWindow: 100000,
+    tokens: 95100, tokensByNode: [100, 20000, 25000, 20000, 25000],
+    surfaceEvents: takeoverSurface(),
+    llmStream: makeTakeoverStream(streamCalls),
+  })
+  // preset 作用域服务：serviceFor 认 toolResultPruner；根 ctx.get 返回 undefined
+  h.ctx.agentPresets.serviceFor = (agent, name) => (name === 'toolResultPruner' ? pruner : h.engine)
+  h.ctx.get = () => undefined
+  await preStep(h, 1)
+  await attemptOverflow(h)
+  assert.equal(pruned.length, 0, '接管成功路径不调用剪枝器（旧历史逐字保持，前缀缓存最大化）')
+  assert.deepEqual(h.engine.regionCalls, [{ start: 2, end: 3 }])
+})
+
+test('接管摘要旁路：reasoningEffort 与会话请求头一致传入 stream options（Bug C 前缀缓存对齐）', async () => {
+  const streamCalls = []
+  const h = mockHarness({
+    tier: 'off', overflowTakeover: true, contextWindow: 100000,
+    tokens: 95100, tokensByNode: [100, 20000, 25000, 20000, 25000],
+    surfaceEvents: takeoverSurface(),
+    llmStream: makeTakeoverStream(streamCalls),
+  })
+  h.session.requestHeader = () => ({ config: { provider: 'test-provider', model: 'test-model', reasoningEffort: 'high' } })
+  await preStep(h, 1)
+  await attemptOverflow(h)
+  assert.deepEqual(h.engine.regionCalls, [{ start: 2, end: 3 }])
+  assert.equal(streamCalls.length, 1)
+  const opts = streamCalls[0]
+  assert.equal(opts.reasoningEffort, 'high', '摘要请求带会话的 reasoningEffort')
+  assert.equal(opts.purpose, 'compaction')
+  assert.equal(opts.provider, 'test-provider')
+  assert.equal(opts.model, 'test-model')
+  const last = opts.messages.at(-1)
+  assert.equal(last.role, 'user')
+  assert.match(last.content[0].text, /CONTEXT CHECKPOINT COMPACTION/, '指令与原生 COMPACTION_INSTRUCTION 一致')
+  assert.equal(h.engine.summarizeCalls.length, 0, '绕过引擎自带 summarize')
+  assert.ok(traceEvents(h.traceStart).some(e => e.ev === 'takeover-summary'))
+  // 接管窗口结束后标记已删：后续压缩回到默认通道
+  await h.engine.compactRegion(2, 3, h.agent, new AbortController().signal)
+  assert.equal(h.engine.summarizeCalls.length, 1, '接管窗口外恢复引擎自带 summarize')
+  assert.equal(streamCalls.length, 1, '不再发旁路请求')
+})
+
+test('引擎包装不叠加（Bug D）：热重载重包后一次溢出事件只判定一次 + 逐候选诊断', async () => {
+  const h = mockHarness({
+    tier: 'off', overflowTakeover: true,
+    contextWindow: 20000, tokens: 35000,
+    tokensByNode: [50, 4000, 14000, 100, 100],
+    surfaceEvents: takeoverSurface(),
+  })
+  await preStep(h, 1)
+  // 模拟插件热重载：新模块实例对同一引擎再包一层（旧模块 WeakSet 已失效）
+  patchEngine(h.ctx, h.config, h.engine, (agent) => h.engine)
+  await attemptOverflow(h)
+  assert.deepEqual(h.engine.ifNeededCalls.map(call => call.trigger), ['context-overflow'], '原生委托只发生一次')
+  const infeasible = traceEvents(h.traceStart).filter(e => e.ev === 'overflow-takeover-infeasible')
+  assert.equal(infeasible.length, 1, '重包不叠加包装：只判定一次')
+  assert.equal(infeasible[0].candidateCount, 4, '逐候选诊断：4 个候选全不可行')  // c=3/4（k=1）、c=2（轮内步）、c=5（k=0 兜底）
+  assert.ok(infeasible[0].candidates.every(d => Array.isArray(d.reasons) && d.reasons.length > 0))
+})
+test('接管旁路不受 engine 对象身份影响：serviceFor 返回另一对象仍命中本地摘要（0.4.6）', async () => {
+  const streamCalls = []
+  const h = mockHarness({
+    tier: 'off', overflowTakeover: true, contextWindow: 100000,
+    tokens: 95100, tokensByNode: [100, 20000, 25000, 20000, 25000],
+    surfaceEvents: takeoverSurface(),
+    llmStream: makeTakeoverStream(streamCalls),
+  })
+  h.session.requestHeader = () => ({ config: { provider: 'test-provider', model: 'test-model', reasoningEffort: 'high' } })
+  // 真机形态：serviceFor 每次调用返回不同的 engine 对象。E2 是第二实例；preStep 会让
+  // instrument 把它也包一层（trace 多一条 engine-instrumented），但接管路径不得用它。
+  const E2 = makeEngine()
+  h.ctx.agentPresets.serviceFor = (agent, name) => (name === 'compaction' ? E2 : undefined)
+  await preStep(h, 1)
+  await attemptOverflow(h)
+  assert.deepEqual(h.engine.regionCalls, [{ start: 2, end: 3 }], 'compactRegion 落在被包装引擎（入参优先）')
+  assert.equal(E2.regionCalls.length, 0, 'serviceFor 返回的另一对象未被触碰')
+  assert.equal(E2.summarizeCalls.length, 0)
+  assert.equal(streamCalls.length, 1, '旁路标记按 sid 键控，不依赖 engine 对象身份')
+  assert.equal(streamCalls[0].reasoningEffort, 'high', '本地摘要带会话的 reasoningEffort')
+  assert.equal(h.engine.summarizeCalls.length, 0, '不走引擎自带 summarize')
+  assert.ok(traceEvents(h.traceStart).some(e => e.ev === 'takeover-summary'))
+  const ev = traceEvents(h.traceStart).find(e => e.ev === 'overflow-takeover')
+  assert.ok(ev)
+  assert.equal(ev.takeoverSummaryFired, true, '诊断：本地摘要实际跑过')
+  assert.equal(ev.sameEngine, true, '诊断：target 为被包装的入参 engine')
+})
+
+test('溢出预防（0.4.8）：下一请求已超窗时 pressure 路径提前接管，不等 400 清缓存', async () => {
+  const streamCalls = []
+  const h = mockHarness({
+    tier: 'manual', overflowTakeover: true, contextWindow: 100000,
+    tokens: 100200, tokensByNode: [100, 20000, 25000, 20000, 25000],
+    surfaceEvents: takeoverSurface(),
+    llmStream: makeTakeoverStream(streamCalls),
+  })
+  await preStep(h, 1)
+  const result = await attemptPressure(h)
+  assert.ok(result, '提前接管成功并返回非空结果')
+  assert.deepEqual(h.engine.regionCalls, [{ start: 2, end: 3 }], '走接管压缩旧段')
+  assert.equal(h.engine.ifNeededCalls.length, 0, '没有委托原生')
+  assert.equal(h.engine.summarizeCalls.length, 0, '走本地摘要旁路')
+  assert.equal(streamCalls.length, 1)
+  const ev = traceEvents(h.traceStart).find(e => e.ev === 'overflow-takeover')
+  assert.ok(ev)
+  assert.equal(ev.why, 'pre-overflow', '标记为提前接管')
+  assert.equal(ev.takeoverSummaryFired, true)
+  assert.equal(traceEvents(h.traceStart).some(e => e.ev === 'compaction-blocked'), false, '没有先 manual 拦截')
+})
+
+test('溢出预防：未超窗的 manual pressure 仍按原档位拦截（不会借 overflowTakeover 绕过 manual）', async () => {
+  const h = mockHarness({
+    tier: 'manual', overflowTakeover: true, contextWindow: 100000,
+    tokens: 95100, tokensByNode: [100, 20000, 25000, 20000, 25000],
+    surfaceEvents: takeoverSurface(),
+  })
+  await preStep(h, 1)
+  assert.equal(await attemptPressure(h), null, '未超窗 → 原 manual 拦截')
+  assert.equal(h.engine.regionCalls.length, 0)
+  assert.ok(traceEvents(h.traceStart).some(e => e.ev === 'compaction-blocked' && e.why === 'manual-ask'))
+})
+
+test('溢出预防（0.4.10）：距窗口不足 4096 时提前接管（maxTokens 被夹到 1 之前）', async () => {
+  const streamCalls = []
+  const h = mockHarness({
+    tier: 'manual', overflowTakeover: true, contextWindow: 100000,
+    tokens: 97000, tokensByNode: [100, 20000, 25000, 20000, 25000],
+    surfaceEvents: takeoverSurface(),
+    llmStream: makeTakeoverStream(streamCalls),
+  })
+  await preStep(h, 1)
+  const result = await attemptPressure(h)
+  assert.ok(result, '距窗口 3000 < 4096 → 提前接管（7d38a5fd 真机：used 197,940 时 max_completion_tokens 已被夹到 1）')
+  assert.deepEqual(h.engine.regionCalls, [{ start: 2, end: 3 }])
+  assert.equal(h.engine.ifNeededCalls.length, 0)
+  const ev = traceEvents(h.traceStart).find(e => e.ev === 'overflow-takeover')
+  assert.ok(ev)
+  assert.equal(ev.why, 'pre-overflow')
+  assert.equal(traceEvents(h.traceStart).some(e => e.ev === 'compaction-blocked'), false)
 })

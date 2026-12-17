@@ -274,6 +274,19 @@ test('Section 交互：下拉改档写 form.set(tier)；开关切换写 form.set
   assert.deepEqual(harness.setCalls.at(-1), ['spareOverflow', true])
 })
 
+test('Section 开关：overflowTakeover 默认关闭，切换写 form.set(overflowTakeover)', () => {
+  const { exports } = loadClient()
+  const harness = fakeCtx()
+  exports.apply(harness.ctx)
+  const node = harness.settingsSlot.component(harness.settingsSlot.def.inject())
+  const found = collect(node)
+  const sw = found.buttons.find(b => b.node.props['aria-label'] === 'refuse-compaction.overflowTakeoverLabel')
+  assert.ok(sw, 'overflowTakeover 开关存在')
+  assert.equal(sw.node.props['aria-checked'], false, '默认关闭')
+  sw.node.props.onClick()
+  assert.deepEqual(harness.setCalls.at(-1), ['overflowTakeover', true])
+})
+
 test('Section 条件显示：预热 / 上下文感知关闭时隐藏子项，开启后才显示且仍能写回开关', () => {
   const off = sectionWith()
   const warmupOff = off.switchFor('warmupLabel')
@@ -467,6 +480,41 @@ test('barText：ask/blocked/refused/allowed/compacted 形态 + 占用率格式',
   const noTurn = barText({ phase: 'blocked', event: { why: 'temporary', expiresAtTurn: 3 }, currentTurn: 2, occupancy: 0.51 }, t)
   assert.match(noTurn, /临时拒绝 · /)
   assert.doesNotMatch(noTurn, /还剩/)
+})
+
+test('barText：占用率优先实时快照（不再显示事件冻结的上一轮 100%）；快照缺失才回退事件值', () => {
+  const { barText } = loadClient().exports
+  // 拦截时事件冻结了 99.996%，但压缩后 state.json 现算 occupancy=0.31
+  const live = barText({
+    phase: 'blocked',
+    event: { why: 'manual-ask', occupancy: 0.99996 },
+    occupancy: 0.31,
+  }, t)
+  assert.match(live, /占用 31%/)
+  assert.doesNotMatch(live, /100%|99%/)
+  // 快照为 0 也要当有效值（不能被 || 吞成事件旧值）
+  const zero = barText({ phase: 'ask', event: { why: 'manual-ask', occupancy: 0.95 }, occupancy: 0 }, t)
+  assert.match(zero, /占用 0%/)
+  // 快照缺失（老宿主 / 未知占用）→ 回退事件里记录的值
+  const fallback = barText({ phase: 'ask', event: { why: 'manual-ask', occupancy: 0.6234 } }, t)
+  assert.match(fallback, /占用 62%/)
+  // 快照为 null → 回退事件值（事件也没有 → 未知）
+  const nullSnap = barText({ phase: 'ask', event: { why: 'manual-ask', occupancy: 0.5 }, occupancy: null }, t)
+  assert.match(nullSnap, /占用 50%/)
+  const unknown = barText({ phase: 'ask', event: { why: 'manual-ask' }, occupancy: null }, t)
+  assert.match(unknown, /占用率未知/)
+})
+
+test('提示条：溢出恢复退役旧事件后 state.json phase=none/event=null → 不渲染旧询问条', () => {
+  const { RefusePromptBar } = loadClient().exports
+  const props = { t, sessionId: 's1', turn: { turn: 4, status: 'closed', steps: [] } }
+  const retired = loadClient({ initialStates: [{ phase: 'none', event: null, eventTurn: undefined, occupancy: 0.31, currentTurn: 5 }, ''] }).exports.RefusePromptBar(props)
+  assert.equal(retired, null, '旧询问条已退役：组件返回 null，不渲染')
+  // 对照：仍被拦下的溢出（forbid 档）事件还在 → 正常渲染拦截条
+  const blocked = loadClient({ initialStates: [{ phase: 'blocked', eventTurn: 4, event: { why: 'forbid-overflow', occupancy: 0.9 }, occupancy: 0.9, currentTurn: 5 }, ''] }).exports.RefusePromptBar(props)
+  assert.notEqual(blocked, null)
+  assert.match(collect(blocked).texts, /已拦截自动压缩/)
+  assert.match(collect(blocked).texts, /禁止（含溢出兜底）/)
 })
 
 test('whyLabel：未知原因回空串（文本退化为两段）', () => {
@@ -1079,3 +1127,14 @@ test('可引导压缩：轮询同步守卫——仅 enabled 的 active 才接管
   assert.equal(harness.pendingInteractions.size, 1)
 })
 
+test('barText：溢出接管形态不拼占用率，轮数取事件 keepRounds（缺失时回落 state 记录）', () => {
+  const { barText } = loadClient().exports
+  const dict = loadClient().exports.MESSAGES.zh
+  const text = barText({ phase: 'takeover', event: { kind: 'overflow-takeover', keepRounds: 2 }, occupancy: 0.93 }, t)
+  assert.equal(text, dict.barTakeover.replace('{k}', '2'))
+  assert.doesNotMatch(text, /%/, '接管文案不复述占用率')
+  const fallback = barText({ phase: 'takeover', event: {}, overflowTakeover: { last: { keepRounds: 1 } } }, t)
+  assert.equal(fallback, dict.barTakeover.replace('{k}', '1'))
+  const zero = barText({ phase: 'takeover', event: {} }, t)
+  assert.equal(zero, dict.barTakeover.replace('{k}', '0'))
+})
