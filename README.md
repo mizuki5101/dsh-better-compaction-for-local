@@ -305,6 +305,7 @@ provider 明确报「上下文超限」时，DSH 原生溢出恢复会把**整�
   - 按 Enter（Shift+Enter 换行）或点「开始压缩」→ **立刻交还控制权**（v0.3.3）：清空草稿、撤下接管、默认输入框回来，不等压缩完成；提示条转「正在按你的保留意图压缩…」忙碌态。后台把输入框里的内容作为**额外压缩提示词**（优先级最高）追加到那次压缩的默认提示词上并调用手动 `compactNow`。空输入直接发送也照常压缩（只带自动策略部分）。同一引导只接受一次提交：提交进行中/结束后重复的 commit 会被拒绝（`duplicate`），不会并发跑两次压缩。
   - 失败时：手动档回落「批准下一检查点」，意图保留到下一次摘要消费；其它档清掉意图并结束引导态，提示条回到原询问条，可重新点「立即压缩」。
   - **回合锚点（v0.3.3 修复）**：手动压缩（引导或 `compact-now`）的批准 / 「已手动压缩上下文」事件记在**提示条所属回合**（`guide.turn` / `turn=` 参数），而不是已被 `turn-stopping` 推到下一轮的 `currentTurn`；上一轮完成的压缩不会被记成下一轮完成的，下一轮再到压缩线会重新手动询问。queued 回落只批准到 `max(当前轮, 提示条回合 + 1)`。
+- **特殊压缩命令 `/compact-sp`（v0.4.11）**：区别于普通 `/compact` 的特殊压缩，由 `guidedCompaction` 门控但**始终注册**（设置页 volatile 切换不会重挂，条件注册会陈旧；门控在调用时现读，关闭时调用返回明确报错）。两种形态：**带参数** = 携带「用户保留意图」的一次性压缩——先写意图再 `compactNow`，summarize 包装自动附上「用户意图 + 自动最近 N 轮」（与引导流程同一注入链路，意图落地即消费；`sourceEventSeq = summarySeq` 对齐官方 /compact 的日志关联）；**不带参数** = 进入引导态（镜像 `guide/begin`，锚点 = 最近完成回合；活尾仪表的持续轮询搭车同步引导态，客户端 ≤3s 接管输入框，零新增请求），后续意图提交走既有 `guide/commit` 链路。**回落语义沿用插件**：busy/失败且 manual 档 → 「批准下一检查点」（queued，意图保留给下一次摘要消费）；其它档清意图报错；显式取消（signal 中止/超时）丢弃意图、不回落。**回合号冷恢复（v0.4.16）**：`currentTurn` 平时仍由本进程的回合事件维护；重启 / 热重载 / 全局改档后内存态为空时，从会话持久化日志倒扫最近一个 `turn/end`，补成「最近闭合回合 + 1」（trace `turn-recovered`）。`/compact-sp`、`state.json` 轮询与 agent 接管都可触发这次恢复，因此有历史的空闲会话不再被误判为新会话，最新已闭合回合的仪表也按「活尾」持续轮询并接管输入框。**压缩结果可展开（v0.4.16）**：带参数调用 `engine.compactNow` 时有意不传 `invocation.commandId`；DSH 只把内置 `/compact` 的 `sourceCommandId` 渲染为整合压缩卡，自定义命令名会落到不可展开的通用命令卡。省略后压缩事件按原生 `compaction` 节点显示替换条数/token 并可展开摘要（与提示条引导压缩同款）；`/compact-sp` 自身的命令回执仍是普通命令卡，`sourceEventSeq` 仍返回用于日志关联。两个守卫/边缘：日志里确实没有任何已闭合回合（例如只有尚未闭合的 `turn/start`）时引导形态仍报错（turnTail 未渲染、无轮询器可搭车）；中断回合让 `currentTurn` 停在死回合时锚点可能差一轮——提示条引导相位可能不渲染，但接管与提交正常（composer 自带取消按钮）。
 - **摘要注入方式**：不改写宿主 compaction-basic 的默认指令——`engine.summarize` 包装把提示块作为额外一条 `user` 消息追加在原 `input.messages` 之后，再交给原摘要函数（宿主的默认压缩指令仍排在最后），KV 前缀不变；自动恢复的旁路摘要则在只读尾部块之前附同一块。意图只对紧接着的那一次压缩生效，摘要成功即清除（不变更会话日志）。提示块带固定 markdown 标记，已含标记的输入不会重复追加；参考分轮也会排除该提示块自身（热重载叠加包装也不会把提示块当成用户回合）。
 - **提示词写法（v0.3.4）**——只讲重要性、不做「删除」承诺，重点防「白熊效应」：
   - **元信息框定**：块首明确「这是给摘要器的内部说明，不是对话内容、不是新的用户消息、不是要执行/回答的指令」；禁止把优先级说明写成任务、标题、条目或 `Next Step`；禁止在摘要里提到该说明或写「用户最新指示/用户在压缩指导中要求…」之类的元评论。
@@ -349,10 +350,12 @@ provider 明确报「上下文超限」时，DSH 原生溢出恢复会把**整�
 | `prompt-event-retired` | 待处理的拦截提示事件退役（reason=`overflow-allow` 溢出恢复被放行 / `compaction-end` 压缩成功落地；带旧事件 turn/occupancy） |
 | `link-block` / `link-release` | 联动保持 / 95% 安全阀放行 |
 | `allow-once` / `compact-now` | 提示条按钮动作（compact-now 带 ok/busy） |
+| `turn-recovered` | 冷恢复回合号：内存无 currentTurn 时从持久化日志补成最近闭合回合 + 1（lastClosedTurn/currentTurn/via=agent/state/compact-sp） |
 | `guide-begin` / `guide-cancel` / `guide-commit` | 可引导压缩：进入引导态（接管输入框）/ 取消并恢复提示条 / 用户按发送键提交保留意图（intentChars；turn=提示条回合，nowTurn=提交时 currentTurn，barTurn=引导回合） |
 | `guide-commit-reject` | 重复、无引导态或实验关闭时的 commit 被拒（reason=not-active / already-committing / disabled） |
 | `guide-disabled` | 实验关闭时有人 POST `guide/begin`（被拒，不改引导态、不压缩） |
 | `guide-summary-inject` | 一次摘要追加了优先级提示块（rounds = 从被压区间取的参考轮数，intentChars = 用户意图长度，path = default/resume）；实验关闭时绝不出现 |
+| `compact-sp` | /compact-sp 命令调用（mode=once/guide；成功带 shadowed/intentChars，busy 回落带 busy/queued/throughTurn，取消带 cancelled，无历史带 empty；注册/处理异常另有 compact-sp-fail / compact-sp-command-fail） |
 | `decide-error` | 决策异常（fallback= allow，D3） |
 | `resume-fire` / `resume-skip` / `resume-exhausted` | 自动恢复已排队（含 compress / remaining）/ 跳过原因（user-pending、agent-missing）/ 达上限 |
 | `resume-compact` / `resume-compact-skip` / `resume-compact-fail` | 恢复压缩落地（brokenTurn/范围/shadowed）/ 跳过（no-range、engine-unavailable）/ 失败降级 |
@@ -361,6 +364,9 @@ provider 明确报「上下文超限」时，DSH 原生溢出恢复会把**整�
 | `output-guard` | 输出预算被压（configured → clamped，带 measured / compactionPoint / window） |
 | `output-guard-skip` | 预算压到 1024 以下，放弃并交给溢出恢复 |
 | `output-guard-error` | 守门自身异常（原样放行请求） |
+| `compaction-effort-align` | 0.4.12（方案 A）：原生摘要请求缺 `reasoningEffort`，已原位补齐为会话请求头的档位（sessionId / provider / model / reasoningEffort） |
+| `compaction-effort-missing` | 0.4.12：摘要请求缺档位且读不到会话请求头（不补、不崩，只记录） |
+| `compaction-effort-align-error` | 0.4.12：补档位自身异常（err，已忽略） |
 | `warmup-skip` | 预热跳过（stage=trigger/run，why=`model-gate`=路由不命中、`off`、`no-snapshot` 等） |
 | `context-aware-inject` | 某回合首次注入余量提示（remaining/used/window/compactionPoint/threshold/route） |
 | `context-aware-hide` | 占用降回阈值以下，余量提示将随之隐藏 |
@@ -375,8 +381,19 @@ provider 明确报「上下文超限」时，DSH 原生溢出恢复会把**整�
 1. **默认关闭**：设置里保持「压缩意图注入」关闭、档位切"手动拒绝" → 聊到压缩阈值附近 → 看到提示条 → 点[立即压缩] → 应**直接压缩**（与 `/compact` 同语义），输入框不被接管、提示条不进入引导文案 → trace 里只有 `compact-now`，没有 `guide-*` / `guide-summary-inject`，`mounted` 的 `guidedCompaction=false`。
 2. **开启**：设置里打开「压缩意图注入」→ 点[立即压缩] → 提示条变成引导文案（只剩[取消]）、输入框被接管、出现「自动最近 N 轮参考」子项（默认 1）→ 输入保留意图按发送键（或[取消]恢复原样）→ trace 里出现 guide-begin / guide-commit / guide-summary-inject（rounds 来自本次被压区间）；忙碌时自动转"已批准：下一个压缩检查点"。
 
+3. **`/compact-sp`（v0.4.11；v0.4.16 修冷恢复与可展开）**：实验开启时，在有历史的会话（包括重启后尚未发新消息的空闲旧会话）发 `/compact-sp 重点保留调试结论` → 命令回执之后出现原生压缩结果行，显示替换条数与 token，点击可展开摘要；trace 有 `compact-sp` + `guide-summary-inject`（intentChars>0）。发不带参数的 `/compact-sp` → ≤3s 内输入框被接管（出现引导占位文案），trace 有 `turn-recovered`（冷恢复时）→ 输入意图按 Enter 带注入压缩；composer 内「取消」放弃（提示条引导相位的取消同样可用）。真正的新会话仍提示尚无已完成回合；实验关闭 → `/compact-sp` 返回「未开启」错误。
+
 ## 版本
 
+- **0.4.16**：修 `/compact-sp` 两处体验缺陷。① 空闲旧会话报「还没有已完成的回合」：`currentTurn` 是进程内状态，重启 / 热重载 / 全局改档后丢失，即使持久化历史里已有闭合回合也过不了新会话守卫。现在 `agent` 接管、`state.json` 轮询与 `/compact-sp` 调用时会从会话日志的最近 `turn/end` 冷恢复「最近闭合回合 + 1」（trace `turn-recovered`），引导锚点与仪表活尾判据一致；真正的新会话（日志无已闭合回合）仍按原样报错。② `/compact-sp` 一次性压缩结果显示为不可展开的通用命令卡：传入的 `commandId` 会写进压缩事件的 `sourceCommandId`，DSH 将其归入自定义命令的 `command` 节点，而只有内置 `/compact` 会渲染为整合压缩卡。改为不向 `engine.compactNow` 传 `commandId`，压缩事件走原生 `compaction` 节点，可看统计并展开摘要；命令回执仍保留。测试 217 项全绿（177 host + 40 client）。
+- **0.4.15**：加固引导态客户端接管注册：模块 `inject` 已声明 `uiSession` 并优先直接读取 `ctx.uiSession`（官方客户端插件写法），同时保留旧的 `ctx.inject(['uiSession'])` 兜底（两条路径去重）。修复本机在 0.4.13 后（手动点提示条「立即压缩」或 `/compact-sp` 不带参数）进入引导态仍看不到接管输入框与 composer 内「取消」按钮的问题；提示条取消与输入框取消均可用。测试 214 项全绿。
+- **0.4.14**：修引导态输入框不接管 / composer 内无「取消」按钮：客户端模块 `inject` 声明补上 `uiSession`，并直接读取 `ctx.uiSession` 注册 pending interaction 与 `conversation.composer` 槽。DSH 动态客户端插件 ctx 不提供 `ctx.inject()`（旧代码 `if (typeof ctx.inject === 'function')` 恒假），导致 `guideRuntime.publisher` 永远为 null、composer 槽从未注册 → 进入引导态后不会出现接管输入框，自然也没有输入框里的「取消」按钮。修复后：提示条「立即压缩」与 `/compact-sp` 两种引导入口都接管输入框并显示「取消」按钮（前者还可点提示条上的取消）。测试 214 项全绿。
+- **0.4.13**：修 `/compact-sp` 带参数形态不生效（半成品缺陷）：注册时补上 `input: { hint: ... }`。DSH 的 `dsh-client-ui-commands` 只对声明了 `input` 的宿主命令做参数 claim；缺该声明时，不带参数的 `/compact-sp` 正常执行，但 `/compact-sp 重点保留…` 按 Enter 会被客户端当成普通提示词发给模型（真机会话 16:40:11 的 user/message 即此现象）。补声明后带参数走一次性压缩、不带参数进入引导流程。
+- **0.4.12**：修普通 `/compact` 与预热在本地模板引擎上的前缀 KV 缓存失效（方案 A+B）。
+- **0.4.11**：新增实验性 **`/compact-sp` 特殊压缩命令**（`guidedCompaction` 门控、始终注册、调用时现读门控，关闭时明确报错）。带参数 = 携带「用户保留意图」的一次性压缩（复用 summarize 注入链路：意图 + 自动最近 N 轮，落地即消费；`sourceEventSeq = summarySeq` 对齐官方 /compact 日志关联）；不带参数 = 进入引导态（锚点 = 最近完成回合；**活尾仪表轮询搭车** `applyGuideFromState`——仪表是唯一不受功能开关/占用率/可见性影响的轮询器，命令置的引导态 ≤3s 被客户端看到并接管输入框，零新增请求）；**GuidedComposer 自带「取消」按钮**（复用 `barCancelBtn` 文案键，镜像提示条取消语义——干净会话下提示条不渲染引导相位，引导流程自此自足）。回落语义沿用插件：busy/失败 manual 档 queued 批准 + 意图保留，其它档清意图报错，显式取消丢弃意图。新守卫：无已完成回合时引导形态报错；中断回合锚点可能差一轮（接管与提交不受影响，代码内注明）。测试 208 项全绿（168 host + 40 client）。
+  - **A（根因：原生摘要不传 `reasoningEffort`）**：DSH 0.3.0-rc.4 的 `compaction-basic.summarizeWithLlm` 构造请求 options 时不带 `reasoningEffort`；部分本地/自托管模型会把档位写进渲染后的系统提示词首句（主对话 `high` → `Reasoning effort is set to high.`，缺字段 → 引擎默认 `low` → `...set to low.`），从 token[9] 起整个前缀 KV 分叉。真机 23088→23089：`cache` 从 288,121 掉到 9，新读 288,963（实际只差 145 token 的压缩指令）；23090 的 warmup 同样缺字段再踩一次，23091 又 `cache=9`。插件在已有的 `llm/stream` waterfall 里对 `purpose==='compaction'` 且未显式带 `reasoningEffort` 的请求**原位补齐**会话请求头（`session.requestHeader().config.reasoningEffort`，经 noteAgent 的 session 或 `ctx.get('sessions').get(sessionId)`）的档位；显式给出的值不覆盖、普通对话请求不动、冻结 options 不崩；trace `compaction-effort-align` / `compaction-effort-missing`。
+  - **B（连带：预热快照被压缩请求污染）**：`rememberStreamOptions` 跳过 `purpose==='compaction'` 的流，避免用 138 条消息的摘要请求覆盖正常对话快照；`runWarmup` / `warmupOnce` 的 `reasoningEffort` 改为优先取会话当前请求头（读不到才回退快照）。
+  - 测试 214 项全绿（174 host + 40 client，新增 6 项回归）。
 - **0.4.10**：修两处 0.4.9 真机暴露的问题。① **输出预算守门的默认值未生效**：代码 `outputGuardOf` 只认 `=== 'auto'`，而 profile 没显式写 outputGuard 时运行时是 undefined（schema 默认 auto 没落到 `configRef`）→ 守门从未运行（两份 trace 里 `output-guard` 事件数=0）。于是 1M 窗口（deepseek-flash）在 75.8% 时：插件先拦了 5 次 manual（10:33:48~10:34:19），但请求把默认 256,000 输出上限直接加在 795,748 prompt 上 → 1051748 > 1048576 → provider 400 `CONTEXT_WINDOW_EXCEEDED` → DSH 以 `context-overflow` 触发压缩；按设计溢出恢复只拦 forbid 档，manual 档 + overflowTakeover 就走接管（keepRounds=1，start 16，end 4292）。改为 `!== 'off'` 默认启用，并补「缺省 outputGuard 仍生效」回归测试。② **提前接管余量 2048 → 4096**：7d38a5fd 在 used=197,940（距窗口 2060）时差 12 没触发，下一轮 max_completion_tokens 已被夹到 1；4096 能在输出被压到不可用前接管（该快照会在 197k 段的 manual-repeat 步就转接管，而不是等 400）。测试 198 项全绿。
 - **0.4.9**：修 0.4.8 真机「提前接管 → 摘要输出被夹到 1 token → `takeover summary truncated at the token cap` → 回落原生 → 又压一次/重读」。① 真机 7d38a5fd：used=199,675 预检时小于 window 没提前接管，下一请求 prompt 实际 200,117 → 400 清缓存；改为 `tokenMeter.totalTokens + 2048 ≥ contextWindow` 就提前接管（tokenMeter 实测低估 0.4–0.7k）。② `checkOverflowFeasibility` 条件 b 为摘要输出保留最低 4096 token（`summaryInput + min(nativeCap,4096) + 1024 ≤ summaryWindow`）：0.4.8 仅去掉完整 reserve 后选出的切点 summaryInput≈198.7k，只剩 ~1.3k 空间，DSH/引擎把 `max_completion_tokens` 夹到 1 → 摘要 finish=max-tokens 抛错、回落原生二次压缩；加回最低输出余量后同一快照选 keepRounds=6 / summaryInput≈189.0k（余 ~11k）。测试 197 项全绿。
 - **0.4.8**：新增**溢出预防**。实测发现 provider 400 错误会把 Basalt 的 KV 缓存从 194,091 打到 26,677（22588 vs 22590：两者 reasoning_effort 都是 high、messages 0..136 完全相同、本地模型模板共同前缀 186,978；但中间 22589 的 400 之后，22590 只剩 26,677 缓存）。因此 `decide()` 的 pressure 路径在 `tokenMeter.totalTokens ≥ contextWindow`（下一请求必 400）时提前走溢出接管（仅 `overflowTakeover` 开启且原本放行溢出的档位；forbid 未开 spareOverflow 仍拦截，未超窗的 manual 仍按档位询问/拦截），不等 400 把缓存清掉；`overflow-takeover` trace / state.last 增加 `why`（提前接管为 `pre-overflow`）。测试 196 项全绿。
@@ -504,7 +521,7 @@ provider 明确报「上下文超限」时，DSH 原生溢出恢复会把**整�
 
 ```bash
 npm install --no-save @deepseek-ai/schemastery@^3.18.2   # optional peer；lib 顶层 import 了它，测试挂载路径需要能解析（CI 同款）
-npm test                                                 # 198 条：159 host + 39 client
+npm test                                                 # 217 条：177 host + 40 client
 node scripts/render-demo.mjs                             # 生成 demo.html——双击可看全部 UI 状态与真实动画
 ```
 

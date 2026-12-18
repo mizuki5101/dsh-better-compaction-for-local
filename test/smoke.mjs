@@ -281,13 +281,17 @@ function mockHarness({
   // surface：surfaceEvents 提供 [(seq, type, data)]，默认空表面（不参与自动恢复）
   const eventLog = new Map()
   const surfaceNodes = []
+  let nextLogSeq = 0
   for (const entry of surfaceEvents ?? []) {
     eventLog.set(entry.seq, entry)
     surfaceNodes.push(entry.seq)
+    if (Number.isSafeInteger(entry.seq) && entry.seq >= nextLogSeq) nextLogSeq = entry.seq + 1
   }
   const session = {
     id: sid,
     header: { id: sid },
+    // 真实 Session 的日志长度（下一事件 seq）；冷恢复按它倒扫 turn/end。
+    seq: nextLogSeq,
     requestHeader: () => ({ config: { provider: 'test-provider', model: 'test-model', ...(maxTokens === undefined ? {} : { maxTokens }) } }),
     // 真实 Session 在请求发出前落盘 request/context（含 contextWindow）；最终防线的同步窗口来源。
     requestContext: () => ({ provider: 'test-provider', model: 'test-model', contextWindow }),
@@ -326,10 +330,17 @@ function mockHarness({
   }
   const config = makeConfig({ tier, spareOverflow, overflowTakeover, promptBar, guidedCompaction, guidedKeepRounds, tierThrows, autoResume, autoResumeMax, autoResumeMinTail, outputGuard, warmup, warmupIdleMs, warmupAwaitMaxMs, warmupModels, contextAware, contextAwareModels, contextAwareTool, contextAwareNote, finalDefense, finalDefenseModels, finalDefensePercent, finalDefenseTokens, finalDefenseNote })
   apply(ctx, config)
+  /** 只追加到原始事件日志（不伪装成 surface 节点），用于模拟磁盘恢复的历史 turn/end 等。 */
+  const appendLogEvent = (entry) => {
+    eventLog.set(entry.seq, entry)
+    nextLogSeq = Math.max(nextLogSeq, entry.seq + 1)
+    session.seq = nextLogSeq
+    return entry
+  }
   // 自动探针：触发一次包装安装（turn=0 → 不记回合、不武装临时窗），
   // 模拟真实时序里 pre-step 先于首次压缩尝试。显式 preStep 调用保持幂等。
   listeners['agent/pre-step']({ agent, messages: [], turn: 0, step: 0, signal: new AbortController().signal, modelSelection: { provider: 'test-provider', model: 'test-model' } }, () => 'next')
-  return { ctx, engine, listeners, routes, session, agent, config, traceStart, sid, promptContexts, commands, toolRegistrations }
+  return { ctx, engine, listeners, routes, session, agent, config, traceStart, sid, promptContexts, commands, toolRegistrations, appendLogEvent }
 }
 
 /* --- 事件驱动辅助（对齐真实触发点：pre-step / turn-stopping / 三调用点） --- */
@@ -2028,12 +2039,266 @@ test('预热门控：手动 /warmup 自检不受 warmupModels 限制', async () 
   const h = mockHarness({ warmup: true, warmupIdleMs: 0, warmupModels: 'basalt/qwen4-basalt-2', llmStream: warmStream, derivedMessages: WARM_MESSAGES })
   await flushProbe()
   await primeSnapshot(h)
-  assert.equal(h.commands.length, 1)
-  assert.equal(h.commands[0].name, 'warmup')
-  const res = await h.commands[0].handler({ agent: h.agent, signal: new AbortController().signal })
+  assert.equal(h.commands.length, 2, 'warmup 与 compact-sp 各注册一条')
+  const warmupCmd = h.commands.find(c => c.name === 'warmup')
+  assert.ok(warmupCmd)
+  const res = await warmupCmd.handler({ agent: h.agent, signal: new AbortController().signal })
   assert.equal(res.kind, 'success', res.text)
   assert.equal(seen.length, 2, '冷 + 热两次自检流')
   assert.equal(seen[0].maxTokens, 1)
+})
+
+/* -------------------------------------------------------------------------- */
+/* /compact-sp 实验命令（v0.4.11）                                              */
+/* -------------------------------------------------------------------------- */
+
+/** 在 harness 注册表里找 /compact-sp 命令（warmup 也注册了，别用下标）。 */
+function compactSpOf(h) {
+  const cmd = h.commands.find(c => c.name === 'compact-sp')
+  assert.ok(cmd, 'apply 应注册 /compact-sp 命令')
+  return cmd
+}
+
+test('/compact-sp 注册：warmup 与 compact-sp 各一条；definitionId 跟随包名', () => {
+  const h = mockHarness()
+  assert.equal(h.commands.length, 2)
+  assert.ok(h.commands.some(c => c.name === 'warmup'))
+  const cmd = compactSpOf(h)
+  assert.equal(cmd.definitionId, 'dsh-better-compaction-for-local/compact-sp')
+  assert.equal(typeof cmd.handler, 'function')
+  // DSH client-ui-commands 只把声明了 input 的命令当「参数命令」：缺 input 时带参数按 Enter 会被当普通提示词发给模型。
+  assert.equal(typeof cmd.input, 'object')
+  assert.ok(cmd.input)
+  assert.equal(typeof cmd.input.hint, 'string')
+  assert.ok(cmd.input.hint.length > 0)
+})
+
+test('/compact-sp 门控：压缩意图注入关闭时报错且不写任何状态（命令始终可见）', async () => {
+  const h = mockHarness({ tier: 'manual' })
+  const res = await compactSpOf(h).handler({ agent: h.agent, signal: new AbortController().signal, rawInput: '保留这个' })
+  assert.equal(res.kind, 'error')
+  assert.match(res.text, /未开启/)
+  const s = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=1` })
+  assert.equal(s.json.guide.enabled, false)
+  assert.equal(s.json.guide.active, false)
+  assert.equal(s.json.guide.intentPending, false)
+  assert.equal(h.engine.nowCalls.length, 0)
+})
+
+test('/compact-sp 新会话守卫：无完成回合时引导形态报错；一次性形态照常', async () => {
+  const h = mockHarness({ guidedCompaction: true, tier: 'manual' })
+  // preStep 探针（turn=0）不记回合 → state.currentTurn 仍是 undefined
+  const guided = await compactSpOf(h).handler({ agent: h.agent, signal: new AbortController().signal })
+  assert.equal(guided.kind, 'error')
+  assert.match(guided.text, /没有已完成的回合/)
+  const s = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}` })
+  assert.equal(s.json.guide.active, false)
+  // 一次性形态不依赖 turnTail 轮询 → 新会话仍可压缩
+  const res = await compactSpOf(h).handler({ agent: h.agent, signal: new AbortController().signal, rawInput: '保留这个' })
+  assert.equal(res.kind, 'success', res.text)
+  assert.equal(h.engine.nowCalls.length, 1)
+})
+
+test('/compact-sp 冷恢复：重启/重载后内存无 currentTurn，历史已有闭合回合（含被中止的末回合）→ 引导可用且锚点正确', async () => {
+  const h = mockHarness({ guidedCompaction: true, tier: 'manual' })
+  // 模拟磁盘恢复的日志：本插件进程内存为空，没有收到过 pre-step / turn-stopping。
+  // 末回合以 aborted 闭合也渲染 turnTail（DSH：turn/end 无论原因都发布 turn-tail），
+  // 正是真实旧会话重启后 /compact-sp 误报「还没有已完成的回合」的形态。
+  h.appendLogEvent({ seq: 4, type: 'turn/start', data: { turn: 1 } })
+  h.appendLogEvent({ seq: 5, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+  h.appendLogEvent({ seq: 9, type: 'turn/start', data: { turn: 2 } })
+  h.appendLogEvent({ seq: 10, type: 'turn/end', data: { turn: 2, reason: { kind: 'aborted' } } })
+  // 回合之后还有其他事件也不影响倒扫。
+  h.appendLogEvent({ seq: 14, type: 'command/run', data: { commandId: 'c-run', name: 'compact-sp' } })
+  const res = await compactSpOf(h).handler({ agent: h.agent, signal: new AbortController().signal })
+  assert.equal(res.kind, 'success', res.text)
+  assert.equal(h.engine.nowCalls.length, 0, '进入引导态不立刻压缩')
+  const s = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=2` })
+  assert.equal(s.json.guide.active, true)
+  assert.equal(s.json.guide.turn, 2, '锚点 = 历史中最近闭合的回合')
+  assert.equal(s.json.currentTurn, 3, 'currentTurn 恢复为最近闭合回合 + 1')
+  assert.equal(s.json.currentTurn, s.json.guide.turn + 1, 'RefuseGauge 活尾判据成立，最新回合仪表会持续轮询并接管输入框')
+  const evs = traceEvents(h.traceStart)
+  const recovered = evs.find(e => e.ev === 'turn-recovered')
+  assert.ok(recovered, '恢复动作可追踪')
+  assert.equal(recovered.via, 'compact-sp')
+  assert.equal(recovered.lastClosedTurn, 2)
+  assert.equal(recovered.currentTurn, 3)
+  assert.ok(evs.some(e => e.ev === 'compact-sp' && e.mode === 'guide' && e.turn === 2))
+  // 恢复后仍走既有引导提交链路（消费意图并真正压缩）。
+  const committed = await callRoute(h, '/refuse-compaction/guide/commit', {
+    method: 'POST',
+    query: `sessionId=${h.sid}`,
+    body: { intent: '保留冷恢复后的结论' },
+  })
+  assert.equal(committed.json.ok, true)
+  assert.equal(h.engine.nowCalls.length, 1)
+})
+
+test('state.json 冷恢复：重启后仅靠轮询也从日志补齐 currentTurn，客户端无需等新回合', async () => {
+  const h = mockHarness({ guidedCompaction: true, tier: 'manual' })
+  h.appendLogEvent({ seq: 0, type: 'turn/start', data: { turn: 3 } })
+  h.appendLogEvent({ seq: 1, type: 'turn/end', data: { turn: 3, reason: { kind: 'completed' } } })
+  h.appendLogEvent({ seq: 2, type: 'turn/start', data: { turn: 4 } })
+  h.appendLogEvent({ seq: 3, type: 'turn/end', data: { turn: 4, reason: { kind: 'completed' } } })
+  const s = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=4` })
+  assert.equal(s.json.currentTurn, 5)
+  assert.equal(s.json.guide.active, false, '只恢复回合号，不擅自进入引导态')
+  const recovered = traceEvents(h.traceStart).find(e => e.ev === 'turn-recovered')
+  assert.equal(recovered?.via, 'state')
+  assert.equal(recovered?.lastClosedTurn, 4)
+  // 第二次轮询沿用已恢复值，不重复扫描/记录。
+  const again = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=4` })
+  assert.equal(again.json.currentTurn, 5)
+  assert.equal(traceEvents(h.traceStart).filter(e => e.ev === 'turn-recovered').length, 1)
+})
+
+test('/compact-sp 冷恢复守卫：日志只有尚未闭合的 turn/start → 仍按无已完成回合报错', async () => {
+  const h = mockHarness({ guidedCompaction: true, tier: 'manual' })
+  h.appendLogEvent({ seq: 0, type: 'turn/start', data: { turn: 1 } })
+  const res = await compactSpOf(h).handler({ agent: h.agent, signal: new AbortController().signal })
+  assert.equal(res.kind, 'error')
+  assert.match(res.text, /没有已完成的回合/)
+  const s = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=1` })
+  assert.equal(s.json.guide.active, false)
+  assert.ok(!traceEvents(h.traceStart).some(e => e.ev === 'turn-recovered'))
+})
+
+test('/compact-sp 一次性：写意图后 compactNow，摘要注入意图+最近 1 轮，不传 commandId 以保留原生可展开压缩节点', async () => {
+  const engine = makeEngine({ summarizeOnNow: true, summarizeInput: twoTurnInput() })
+  const h = mockHarness({ tier: 'manual', guidedCompaction: true, engine })
+  turnEnd(h, 1) // currentTurn = 2
+  const calls = []
+  const controller = new AbortController()
+  // 覆写 compactNow：记录实际传入的参数个数/值，并手动触发摘要包装注入。
+  engine.compactNow = async (...args) => {
+    const [agent, signal, sourceCommandId] = args
+    calls.push({ agent, signal, sourceCommandId, argCount: args.length })
+    await engine.summarize(twoTurnInput(), agent, signal)
+    return { shadowedSeqs: [1, 2], summarySeq: 42 }
+  }
+  const res = await compactSpOf(h).handler({ agent: h.agent, signal: controller.signal, rawInput: '重点保留调试结论与路径', commandId: 'cmd-sp-1' })
+  assert.equal(res.kind, 'success', res.text)
+  assert.match(res.text, /替换 2 条历史/)
+  assert.equal(res.sourceEventSeq, 42, 'sourceEventSeq = summarySeq（对齐官方 /compact 的日志关联）')
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].agent, h.agent)
+  assert.equal(calls[0].signal, controller.signal, 'signal 透传（UI 取消生效）')
+  assert.equal(calls[0].argCount, 2, '只传 agent/signal：第三参 sourceCommandId 会让自定义命令的压缩事件被归入不可展开的通用命令卡片')
+  assert.equal(calls[0].sourceCommandId, undefined)
+  const evs = traceEvents(h.traceStart)
+  const inject = evs.find(e => e.ev === 'guide-summary-inject')
+  assert.ok(inject, '摘要走了引擎包装：注入发生')
+  assert.equal(inject.intentChars, '重点保留调试结论与路径'.length)
+  const sp = evs.filter(e => e.ev === 'compact-sp')
+  assert.equal(sp.length, 1)
+  assert.equal(sp[0].ok, true)
+  assert.equal(sp[0].shadowed, 2)
+  const s = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=2` })
+  assert.equal(s.json.phase, 'compacted')
+  assert.equal(s.json.event.kind, 'compacted')
+  assert.equal(s.json.allowOnce, true, 'allowOnceTurn = 当前回合')
+  assert.equal(s.json.guide.intentPending, false, '意图已被摘要消费（settleGuide）')
+  const messages = engine.summarizeCalls[0].input.messages
+  const guideText = JSON.stringify(messages[messages.length - 1])
+  assert.match(guideText, /重点保留调试结论与路径/, '用户原话逐字进摘要提示')
+  assert.match(guideText, /latest request/, '自动最近 1 轮参考')
+})
+
+test('/compact-sp 忙碌回落：manual 档批准下一检查点且保留意图；非 manual 档清意图', async () => {
+  const busyEngine = () => makeEngine({ failNow: Object.assign(new Error('engine is busy'), { kind: 'busy' }) })
+  const h = mockHarness({ tier: 'manual', guidedCompaction: true, engine: busyEngine() })
+  turnEnd(h, 1)
+  const res = await compactSpOf(h).handler({ agent: h.agent, signal: new AbortController().signal, rawInput: '保留这个' })
+  assert.equal(res.kind, 'error')
+  assert.match(res.text, /批准到下一检查点/)
+  const s = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=2` })
+  assert.equal(s.json.phase, 'queued')
+  assert.equal(s.json.event.kind, 'queued')
+  assert.equal(s.json.allowOnce, true, 'allowOnceTurn = max(nowTurn, nowTurn+1)')
+  assert.equal(s.json.guide.intentPending, true, 'manual 档回落保留意图给下一次摘要')
+  assert.ok(traceEvents(h.traceStart).some(e => e.ev === 'compact-sp' && e.queued === true && e.busy === true))
+  // 非 manual 档：不回落，清意图
+  const h2 = mockHarness({ tier: 'off', guidedCompaction: true, engine: busyEngine() })
+  turnEnd(h2, 1)
+  const res2 = await compactSpOf(h2).handler({ agent: h2.agent, signal: new AbortController().signal, rawInput: '保留这个' })
+  assert.equal(res2.kind, 'error')
+  assert.match(res2.text, /特殊压缩失败/)
+  const s2 = await callRoute(h2, '/refuse-compaction/state.json', { query: `sessionId=${h2.sid}&turn=2` })
+  assert.equal(s2.json.guide.intentPending, false, '非 manual 档失败清意图')
+  assert.notEqual(s2.json.phase, 'queued')
+})
+
+test('/compact-sp 取消：signal 已中止 → 取消文案，意图丢弃、不回落批准', async () => {
+  const controller = new AbortController()
+  const engine = makeEngine({ failNow: Object.assign(new Error('This operation was aborted'), { kind: 'cancelled' }) })
+  const h = mockHarness({ tier: 'manual', guidedCompaction: true, engine })
+  turnEnd(h, 1)
+  controller.abort()
+  const res = await compactSpOf(h).handler({ agent: h.agent, signal: controller.signal, rawInput: '保留这个' })
+  assert.equal(res.kind, 'error')
+  assert.match(res.text, /取消/)
+  const s = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=2` })
+  assert.equal(s.json.guide.intentPending, false, '取消是显式退出：意图不保留')
+  assert.notEqual(s.json.phase, 'queued', '取消不回落批准')
+})
+
+test('/compact-sp 无历史：compactNow 返回 null → 「暂无可压缩」，意图丢弃', async () => {
+  const engine = makeEngine()
+  engine.compactNow = async () => null
+  const h = mockHarness({ tier: 'manual', guidedCompaction: true, engine })
+  turnEnd(h, 1)
+  const res = await compactSpOf(h).handler({ agent: h.agent, signal: new AbortController().signal, rawInput: '保留这个' })
+  assert.equal(res.kind, 'success')
+  assert.match(res.text, /暂无可压缩/)
+  const s = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=2` })
+  assert.equal(s.json.guide.intentPending, false)
+  assert.equal(s.json.allowOnce, false, '没有发生压缩 → 不批准')
+})
+
+test('/compact-sp agent/engine 缺失：报错且不碰状态', async () => {
+  const h = mockHarness({ guidedCompaction: true, compactionMissing: true })
+  turnEnd(h, 1)
+  const res = await compactSpOf(h).handler({ agent: h.agent, signal: new AbortController().signal, rawInput: '保留这个' })
+  assert.equal(res.kind, 'error')
+  assert.match(res.text, /压缩引擎不可用/)
+  const h2 = mockHarness({ guidedCompaction: true })
+  const res2 = await compactSpOf(h2).handler({ signal: new AbortController().signal, rawInput: '保留这个' })
+  assert.equal(res2.kind, 'error')
+  assert.match(res2.text, /无法定位当前会话/)
+})
+
+test('/compact-sp 引导：不带参数进入引导态（锚点=最近完成回合）不压缩；guide/commit 能消费', async () => {
+  const engine = makeEngine({ summarizeOnNow: true, summarizeInput: twoTurnInput() })
+  const h = mockHarness({ tier: 'manual', guidedCompaction: true, engine })
+  turnEnd(h, 2) // currentTurn = 3 → 锚点 = 2
+  const res = await compactSpOf(h).handler({ agent: h.agent, signal: new AbortController().signal })
+  assert.equal(res.kind, 'success', res.text)
+  assert.match(res.text, /压缩意图注入/)
+  const s = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=2` })
+  assert.equal(s.json.guide.active, true)
+  assert.equal(s.json.guide.turn, 2, '锚点 = 最近完成回合')
+  assert.equal(s.json.guide.intentPending, false)
+  assert.equal(h.engine.nowCalls.length, 0, '进入引导态不立刻压缩')
+  assert.ok(traceEvents(h.traceStart).some(e => e.ev === 'compact-sp' && e.mode === 'guide' && e.turn === 2))
+  // 纯空白参数也视为不带参数
+  const res2 = await compactSpOf(h).handler({ agent: h.agent, signal: new AbortController().signal, rawInput: '   ' })
+  assert.equal(res2.kind, 'success')
+  // 引导态可被既有 guide/commit 链路消费（意图注入 + 压缩落地）
+  const committed = await callRoute(h, '/refuse-compaction/guide/commit', {
+    method: 'POST',
+    query: `sessionId=${h.sid}`,
+    body: { intent: '重点保留接口签名' },
+  })
+  assert.equal(committed.json.ok, true)
+  assert.equal(h.engine.nowCalls.length, 1, 'commit 才真正压缩')
+  const after = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=2` })
+  assert.equal(after.json.guide.active, false, '提交后退出引导态')
+  assert.equal(after.json.guide.intentPending, false, '意图已消费')
+  assert.equal(after.json.phase, 'compacted')
+  const messages = engine.summarizeCalls[0].input.messages
+  const guideText = JSON.stringify(messages[messages.length - 1])
+  assert.match(guideText, /重点保留接口签名/, 'commit 的意图逐字注入')
 })
 
 /* -------------------------------------------------------------------------- */
@@ -3719,4 +3984,115 @@ test('溢出预防（0.4.10）：距窗口不足 4096 时提前接管（maxToken
   assert.ok(ev)
   assert.equal(ev.why, 'pre-overflow')
   assert.equal(traceEvents(h.traceStart).some(e => e.ev === 'compaction-blocked'), false)
+})
+
+/* -------------------------------------------------------------------------- */
+/* 16. 原生摘要 reasoningEffort 透传（方案 A）+ 预热快照/档位以请求头为准（方案 B） */
+/* -------------------------------------------------------------------------- */
+
+/** 像原生 summarizeWithLlm 一样构造一个未冻结的摘要 options（无 reasoningEffort）。 */
+function nativeCompactionOptions(h, extra = {}) {
+  return {
+    provider: 'test-provider', model: 'test-model',
+    messages: [{ role: 'system', content: [{ type: 'text', text: 'sys' }] }, { role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+    maxTokens: 4096, sessionId: h.sid, purpose: 'compaction',
+    ...extra,
+  }
+}
+
+/** 走 llm/stream 监听器，返回下游收到 options 的引用（原地改可被观察）。 */
+async function fireLlmStream(h, options) {
+  const listener = h.listeners['llm/stream']
+  assert.ok(listener, 'apply 未注册 llm/stream')
+  let seen = null
+  for await (const _ of listener(options, async function* () { seen = options; yield { type: 'finish' } })) { /* drain */ }
+  return seen
+}
+
+test('原生摘要缺 reasoningEffort → llm/stream 原位补齐会话请求头的档位（方案 A，23089 回归）', async () => {
+  const h = mockHarness({ tier: 'off' })
+  h.session.requestHeader = () => ({ config: { provider: 'test-provider', model: 'test-model', reasoningEffort: 'high' } })
+  await preStep(h, 1) // noteAgent：建立 sessionAgents 映射
+  const opts = nativeCompactionOptions(h)
+  const seen = await fireLlmStream(h, opts)
+  assert.equal(seen, opts, '不改对象引用（原地补字段）')
+  assert.equal(opts.reasoningEffort, 'high', '摘要请求补上会话的 high，不再落到引擎默认 low')
+  assert.equal(opts.purpose, 'compaction')
+  assert.equal(opts.messages.length, 2, '消息内容不动')
+  const ev = traceEvents(h.traceStart).find(e => e.ev === 'compaction-effort-align')
+  assert.ok(ev)
+  assert.equal(ev.reasoningEffort, 'high')
+  assert.equal(ev.sessionId, h.sid)
+})
+
+test('方案 A：显式带 reasoningEffort 不覆盖；非摘要请求不动；冻结选项不崩', async () => {
+  const h = mockHarness({ tier: 'off' })
+  h.session.requestHeader = () => ({ config: { provider: 'test-provider', model: 'test-model', reasoningEffort: 'high' } })
+  await preStep(h, 1)
+  const explicit = nativeCompactionOptions(h, { reasoningEffort: 'low' })
+  await fireLlmStream(h, explicit)
+  assert.equal(explicit.reasoningEffort, 'low', '调用方显式指定优先')
+  const normal = nativeCompactionOptions(h)
+  delete normal.purpose
+  await fireLlmStream(h, normal)
+  assert.equal('reasoningEffort' in normal, false, '普通对话请求不被改写')
+  const frozen = Object.freeze(nativeCompactionOptions(h))
+  await fireLlmStream(h, frozen)
+  assert.equal(Object.isFrozen(frozen), true)
+  assert.equal(traceEvents(h.traceStart).filter(e => e.ev === 'compaction-effort-align').length, 0, '显式已带 effort / 冻结对象都不补、也不发 align trace')
+})
+
+test('方案 A：请求头无 effort 或会话未知 → 不补、不崩，trace compaction-effort-missing', async () => {
+  const h = mockHarness({ tier: 'off' })
+  // 默认 mock requestHeader 没有 reasoningEffort
+  const opts = nativeCompactionOptions(h)
+  const seen = await fireLlmStream(h, opts)
+  assert.equal(seen, opts)
+  assert.equal('reasoningEffort' in opts, false)
+  assert.ok(traceEvents(h.traceStart).some(e => e.ev === 'compaction-effort-missing' && e.sessionId === h.sid))
+})
+
+test('方案 A：noteAgent 未覆盖（直接走 ctx.sessions.get(sessionId)）也能补上档位', async () => {
+  const h = mockHarness({ tier: 'off' })
+  h.ctx.get = (name) => (name === 'sessions' ? { get: (id) => (id === h.sid ? { requestHeader: () => ({ config: { reasoningEffort: 'high' } }) } : undefined) } : undefined)
+  // 不调 preStep：sessionAgents 里没有本会话记录（本 harness 是新建的）
+  const opts = nativeCompactionOptions(h)
+  await fireLlmStream(h, opts)
+  assert.equal(opts.reasoningEffort, 'high')
+})
+
+test('方案 B：purpose=compaction 的摘要请求不再覆盖预热快照（23090 回归）', async () => {
+  const seen = []
+  async function* warmStream(options) { seen.push(options); yield { type: 'finish', reason: { kind: 'completed' } } }
+  const h = mockHarness({ warmup: true, warmupIdleMs: 0, llmStream: warmStream, derivedMessages: WARM_MESSAGES })
+  h.session.requestHeader = () => ({ config: { provider: 'test-provider', model: 'test-model', reasoningEffort: 'high' } })
+  async function* normalStream(options) { yield { type: 'finish' } }
+  // 1) 正常对话请求建立快照（无 reasoningEffort？不，模拟真实：有 high）
+  await fireLlmStream(h, { provider: 'test-provider', model: 'test-model', messages: WARM_MESSAGES, reasoningEffort: 'high', temperature: 0.7, sessionId: h.sid })
+  // 2) 原生摘要请求（compaction，无 reasoningEffort）——不能覆盖快照
+  const summaryOpts = nativeCompactionOptions(h, { messages: [{ role: 'system', content: [] }, ...WARM_MESSAGES] })
+  await fireLlmStream(h, summaryOpts)
+  assert.equal(summaryOpts.reasoningEffort, 'high', '方案 A：摘要请求本身也被补齐')
+  // 3) 压缩结束 → warmup：应仍复刻正常对话快照（messages=WARM_MESSAGES, effort=high）
+  await fireCompactionEnd(h)
+  await settleWarmup()
+  assert.equal(seen.length, 1)
+  assert.equal(seen[0].maxTokens, 1)
+  assert.equal(seen[0].reasoningEffort, 'high')
+  assert.equal(seen[0].messages, WARM_MESSAGES, '快照 messages 仍是正常对话（没被摘要的巨量 messages 覆盖）')
+  assert.equal(seen[0].tools, undefined)
+})
+
+test('方案 B：warmupOnce / runWarmup 的 reasoningEffort 以会话请求头为准（会话档位变化、快照过时）', async () => {
+  const seen = []
+  async function* warmStream(options) { seen.push(options); yield { type: 'finish', reason: { kind: 'completed' } } }
+  const h = mockHarness({ warmup: true, warmupIdleMs: 0, llmStream: warmStream, derivedMessages: WARM_MESSAGES })
+  h.session.requestHeader = () => ({ config: { provider: 'test-provider', model: 'test-model', reasoningEffort: 'high' } })
+  // primeSnapshot 带 reasoningEffort high；随后请求头改 low（模拟快照旧）
+  await fireLlmStream(h, { provider: 'test-provider', model: 'test-model', messages: WARM_MESSAGES, reasoningEffort: 'high', tools: [{ name: 't' }], toolHistory: { gen: 1 }, temperature: 0.7, sessionId: h.sid })
+  h.session.requestHeader = () => ({ config: { provider: 'test-provider', model: 'test-model', reasoningEffort: 'low' } })
+  await fireCompactionEnd(h)
+  await settleWarmup()
+  assert.equal(seen.length, 1)
+  assert.equal(seen[0].reasoningEffort, 'low', 'runWarmup 用请求头档位，不用快照旧值')
 })

@@ -92,8 +92,8 @@ function fakeCtx({ ns = 'refuse-compaction' } = {}) {
       return () => {}
     },
   }
-  // ctx.inject(['uiSession'], cb) 的可选注入替身：收集 pending interaction，
-  // 供引导压缩（GuidedComposer 接管）测试使用。
+  // 0.4.14：插件模块 inject 声明包含 uiSession 后，动态客户端 ctx 直接暴露 ctx.uiSession。
+  // 旧版本动态 fac ctx 不提供 ctx.inject（会被忽略）；fixture 走与真实一致的声明路径。
   const pendingInteractions = new Map()
   const uiSession = {
     registerPendingInteraction(precedence) {
@@ -106,6 +106,7 @@ function fakeCtx({ ns = 'refuse-compaction' } = {}) {
     },
   }
   const ctx = {
+    uiSession,
     locale: {
       bind: (nsBound) => (key) => `${nsBound}.${key}`,
       register: (ns, id, dict) => {
@@ -125,11 +126,6 @@ function fakeCtx({ ns = 'refuse-compaction' } = {}) {
       },
     },
     slots,
-    inject(deps, cb) {
-      if (Array.isArray(deps) && deps.includes('uiSession')) {
-        cb({ uiSession, effect(fn) { fn(); return () => {} } })
-      }
-    },
     effect(fn) {
       fn()
     },
@@ -211,7 +207,7 @@ function sectionWith(valuePatch = {}) {
 test('client 加载：id=包名，导出 apply/inject/MESSAGES/barText', () => {
   const { exports } = loadClient()
   assert.equal(typeof exports.apply, 'function')
-  assert.deepEqual([...exports.inject], ['slots', 'configForms', 'locale'])
+  assert.deepEqual([...exports.inject], ['slots', 'configForms', 'locale', 'uiSession'])
   assert.ok(exports.MESSAGES.zh && exports.MESSAGES.en)
   assert.equal(typeof exports.barText, 'function')
   assert.equal(typeof exports.RefusePromptBar, 'function')
@@ -1057,7 +1053,7 @@ test('可引导压缩：GuidedComposer 编辑写回原生 draft；按发送键�
   ta.props.onChange({ currentTarget: { value: '保留这个，删掉旧实验' } })
   assert.equal(draft, '保留这个，删掉旧实验', '编辑写回原生 InputActions.setDraft')
   assert.deepEqual(writes, ['保留这个，删掉旧实验'])
-  const sendBtn = findNode(comp, n => n.tag === 'button')
+  const sendBtn = findNode(comp, n => n.tag === 'button' && n.children.includes(t('guideSend')))
   sendBtn.props.onClick()
   // 不等响应：控制权已经交还（草稿清空、接管撤下、commit 请求已发）
   assert.equal(draft, '', '按下发送键立刻清空草稿')
@@ -1083,9 +1079,36 @@ test('可引导压缩：GuidedComposer 编辑写回原生 draft；按发送键�
     return { ok: true, json: async () => ({ ok: true, turn: 3 }) }
   }
   const empty = loaded.exports.GuidedComposer({ t, matched: interaction2, inputActions: { setDraft() {} }, useInput: (sel) => sel({ draft: '' }) })
-  findNode(empty, n => n.tag === 'button').props.onClick()
+  findNode(empty, n => n.tag === 'button' && n.children.includes(t('guideSend'))).props.onClick()
   await new Promise(resolve => setTimeout(resolve, 20))
   assert.equal(sentIntent, '')
+})
+
+test('可引导压缩：GuidedComposer 的「取消」按钮 → 清草稿 + 撤下接管 + POST guide/cancel', async () => {
+  const loaded = loadClient()
+  const harness = fakeCtx()
+  loaded.exports.apply(harness.ctx)
+  loaded.exports.ensureGuideInteraction('s1')
+  const interaction = [...harness.pendingInteractions.values()][0]
+  let draft = '想保留的内容'
+  const actions = { setDraft(next) { draft = next } }
+  const posts = []
+  loaded.sandbox.fetch = async (url, opts) => {
+    posts.push([url, opts])
+    return { ok: true, json: async () => ({ ok: true, cancelled: true }) }
+  }
+  const comp = loaded.exports.GuidedComposer({ t, matched: interaction, inputActions: actions, useInput: (sel) => sel({ draft }) })
+  const { buttons } = collect(comp)
+  assert.deepEqual(buttons.map(b => b.label), ['取消', '开始压缩'], '取消在左、开始压缩在右（与提示条按钮序一致）')
+  const cancelBtn = buttons.find(b => b.label === '取消')
+  assert.ok(cancelBtn)
+  cancelBtn.node.props.onClick()
+  assert.equal(draft, '', '取消立刻清空草稿')
+  assert.equal(harness.pendingInteractions.size, 0, '取消立刻撤下接管（默认输入框回来）')
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(posts.length, 1)
+  assert.equal(posts[0][0], '/refuse-compaction/guide/cancel?sessionId=s1')
+  assert.equal(JSON.stringify(posts[0][1]), JSON.stringify({ method: 'POST' }))
 })
 
 test('可引导压缩：轮询同步守卫——仅 enabled 的 active 才接管；committing / 已交还 / 实验关闭都不接管', () => {
