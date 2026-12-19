@@ -51,7 +51,7 @@ function cell(value) {
   return { get: () => value }
 }
 
-function makeConfig({ tier = 'off', spareOverflow = false, overflowTakeover = false, promptBar = true, guidedCompaction = false, guidedKeepRounds = 1, tierThrows = false, autoResume = 'off', autoResumeMax = 2, autoResumeMinTail = 8192, outputGuard = 'auto', warmup = false, warmupIdleMs = 3000, warmupAwaitMaxMs = 60000, warmupModels = '*', contextAware = false, contextAwareModels = '*', contextAwareTool = true, contextAwareNote, finalDefense = false, finalDefenseModels = '*', finalDefensePercent = 0, finalDefenseTokens = 0, finalDefenseNote } = {}) {
+function makeConfig({ tier = 'off', spareOverflow = false, overflowTakeover = false, promptBar = true, guidedCompaction = false, guidedKeepRounds = 1, subagentCompactTool = true, tierThrows = false, autoResume = 'off', autoResumeMax = 2, autoResumeMinTail = 8192, outputGuard = 'auto', warmup = false, warmupIdleMs = 3000, warmupAwaitMaxMs = 60000, warmupModels = '*', contextAware = false, contextAwareModels = '*', contextAwareTool = true, contextAwareNote, finalDefense = false, finalDefenseModels = '*', finalDefensePercent = 0, finalDefenseTokens = 0, finalDefenseNote } = {}) {
   return {
     tier: tierThrows ? { get() { throw new Error('cell exploded') } } : cell(tier),
     spareOverflow: cell(spareOverflow),
@@ -59,6 +59,7 @@ function makeConfig({ tier = 'off', spareOverflow = false, overflowTakeover = fa
     promptBar: cell(promptBar),
     guidedCompaction: cell(guidedCompaction),
     guidedKeepRounds: cell(guidedKeepRounds),
+    subagentCompactTool: cell(subagentCompactTool),
     autoResume: cell(autoResume),
     autoResumeMax: cell(autoResumeMax),
     autoResumeMinTail: cell(autoResumeMinTail),
@@ -154,6 +155,7 @@ function mockHarness({
   promptBar = true,
   guidedCompaction = false,
   guidedKeepRounds = 1,
+  subagentCompactTool = true,
   engine = makeEngine(),
   compactionMissing = false,
   tierThrows = false,
@@ -312,9 +314,16 @@ function mockHarness({
     // 真实 Agent 的 model.current() 形状；测试可覆盖 h.agent.model.current。
     model: { current: () => ({ provider: 'test-provider', model: 'test-model' }) },
     steers: [],
+    injects: [],
+    status: 'idle',
     // 真实 Agent.steer(message)：进入 next-step 队列（不新开回合）。
     steer(message) {
       agent.steers.push(message)
+      agent.inbox.nextStep.push(message)
+    },
+    // 真实 Agent.inject(message)：进入 next-step 队列，不唤醒驱动（子代理读数上报用）。
+    inject(message) {
+      agent.injects.push(message)
       agent.inbox.nextStep.push(message)
     },
     // agent 作用域的 tools 服务：记录注册/注销，供上下文感知工具断言。
@@ -328,7 +337,7 @@ function mockHarness({
       },
     },
   }
-  const config = makeConfig({ tier, spareOverflow, overflowTakeover, promptBar, guidedCompaction, guidedKeepRounds, tierThrows, autoResume, autoResumeMax, autoResumeMinTail, outputGuard, warmup, warmupIdleMs, warmupAwaitMaxMs, warmupModels, contextAware, contextAwareModels, contextAwareTool, contextAwareNote, finalDefense, finalDefenseModels, finalDefensePercent, finalDefenseTokens, finalDefenseNote })
+  const config = makeConfig({ tier, spareOverflow, overflowTakeover, promptBar, guidedCompaction, guidedKeepRounds, subagentCompactTool, tierThrows, autoResume, autoResumeMax, autoResumeMinTail, outputGuard, warmup, warmupIdleMs, warmupAwaitMaxMs, warmupModels, contextAware, contextAwareModels, contextAwareTool, contextAwareNote, finalDefense, finalDefenseModels, finalDefensePercent, finalDefenseTokens, finalDefenseNote })
   apply(ctx, config)
   /** 只追加到原始事件日志（不伪装成 surface 节点），用于模拟磁盘恢复的历史 turn/end 等。 */
   const appendLogEvent = (entry) => {
@@ -4095,4 +4104,404 @@ test('方案 B：warmupOnce / runWarmup 的 reasoningEffort 以会话请求头�
   await settleWarmup()
   assert.equal(seen.length, 1)
   assert.equal(seen[0].reasoningEffort, 'low', 'runWarmup 用请求头档位，不用快照旧值')
+})
+
+/* -------------------------------------------------------------------------- */
+/* 17. 主模型 → 子代理：带意图的特殊压缩（compact_subagent，意图注入的子项）        */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * 父 + 子代理 harness：复用 mockHarness 造父会话，补 subagents / agents 两个宿主服务，
+ * 再造一个子 agent（独立 session / inbox / agent.ctx.tools / status）并经 subagent/start 登记。
+ */
+function subagentHarness({
+  guidedCompaction = true, subagentCompactTool = true, tier = 'off', tokens = 0, childTokens = 0, contextWindow = 100000,
+  engine, childSurfaceEvents, childStatus = 'idle', noService = false,
+  finalDefense = false, finalDefenseTokens = 0, autoResume = 'off', warmup = false,
+} = {}) {
+  const h = mockHarness({ guidedCompaction, subagentCompactTool, tier, tokens, contextWindow, engine: engine ?? makeEngine({ summarizeOnNow: true }), finalDefense, finalDefenseTokens, autoResume, warmup })
+  sessionCounter += 1
+  const childSid = `child-${sessionCounter}`
+  const child = {
+    session: {
+      id: childSid,
+      header: { id: childSid, origin: 'subagent', parentSession: h.sid },
+      seq: 0,
+      requestHeader: () => ({ config: { provider: 'test-provider', model: 'test-model' } }),
+      requestContext: () => ({ provider: 'test-provider', model: 'test-model', contextWindow }),
+      surface: { nodes: [], replaceGeneration: 0, contentGeneration: 1 },
+      eventAt: () => undefined,
+      toolHistory: () => undefined,
+    },
+    inbox: { nextTurn: [], nextStep: [] },
+    steers: [],
+    injects: [],
+    followups: [],
+    status: childStatus,
+    options: { provider: 'test-provider', model: 'test-model' },
+    model: { current: () => ({ provider: 'test-provider', model: 'test-model' }) },
+    steer(message) { child.steers.push(message); child.inbox.nextStep.push(message) },
+    inject(message) { child.injects.push(message); child.inbox.nextStep.push(message) },
+    followup(message) { child.followups.push(message); child.inbox.nextTurn.push(message) },
+    ctx: { tools: { register() { return () => {} } } },
+  }
+  // 子会话表面（surfaceEvents：[(seq,type,data)]）
+  const childLog = new Map()
+  const childNodes = []
+  for (const entry of childSurfaceEvents ?? []) {
+    childLog.set(entry.seq, entry)
+    childNodes.push(entry.seq)
+  }
+  child.session.surface.nodes = childNodes
+  child.session.eventAt = (seq) => childLog.get(seq)
+  h.ctx.tokenMeter.measure = (session) => ({ totalTokens: session?.id === childSid ? childTokens : tokens })
+  const agents = new Map([[h.sid, h.agent], [childSid, child]])
+  const tree = { root: h.agent, members: new Set([h.sid, childSid]) }
+  if (!noService) {
+    h.ctx.get = ((orig) => (name) => {
+      if (name === 'agents') return { get: (id) => agents.get(id) }
+      if (name === 'subagents') {
+        return {
+          resolveName: async (caller, name) => (name === 'worker' ? childSid : name),
+          namesOf: (agent) => ({ self: agent === child ? 'worker' : 'lead', ...(agent === child ? { parent: 'lead' } : {}) }),
+          rootOf: (agent) => (tree.members.has(agent.session.id) ? tree.root : (() => { throw new Error('no tree') })()),
+        }
+      }
+      return orig(name)
+    })(h.ctx.get)
+  }
+  h.listeners['agent/created']({ agent: h.agent })
+  h.listeners['agent/created']({ agent: child })
+  h.listeners['subagent/start']({ id: childSid, parentSessionId: h.sid, provider: 'spawn', local: true })
+  return Object.assign(h, { child, childSid, agents })
+}
+
+function toolOf(h, name = 'compact_subagent') {
+  const record = h.toolRegistrations.find(r => r.def.name === name)
+  assert.ok(record, `agent 作用域未注册 ${name}`)
+  return record
+}
+
+/** 子代理表面：系统头 + 3 个回合，每个回合 user + assistant(带 step) 。 */
+function childThreeTurnSurface() {
+  return [
+    { seq: 1, type: 'system/message', data: { turn: 0, message: { role: 'system', content: [{ type: 'text', text: 'sys' }] } } },
+    { seq: 2, type: 'user/message', data: { turn: 1, message: { role: 'user', content: [{ type: 'text', text: 'task 1' }] } } },
+    { seq: 3, type: 'assistant/message', data: { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'done 1' }], source: { provider: 'test-provider', model: 'test-model' } } } },
+    { seq: 4, type: 'user/message', data: { turn: 2, message: { role: 'user', content: [{ type: 'text', text: 'task 2' }] } } },
+    { seq: 5, type: 'assistant/message', data: { turn: 2, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'done 2' }], source: { provider: 'test-provider', model: 'test-model' } } } },
+    { seq: 6, type: 'user/message', data: { turn: 3, message: { role: 'user', content: [{ type: 'text', text: 'task 3' }] } } },
+    { seq: 7, type: 'assistant/message', data: { turn: 3, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'done 3' }], source: { provider: 'test-provider', model: 'test-model' } } } },
+  ]
+}
+
+test('compact_subagent：仅「压缩意图注入」开启时注册到父 agent 作用域；关闭时不注册，运行中关闭则撤销', () => {
+  const off = subagentHarness({ guidedCompaction: false })
+  assert.equal(off.toolRegistrations.some(r => r.def.name === 'compact_subagent'), false, '关闭 → 不注册')
+  const on = subagentHarness({ guidedCompaction: true })
+  const record = toolOf(on)
+  assert.equal(record.def.host, 'independent')
+  assert.deepEqual(record.def.parameters.required, ['agent', 'intent'], '意图必填')
+  // 运行中关闭：volatile 现读 → 下次对账撤销
+  on.config.guidedCompaction = cell(false)
+  on.listeners['agent/created']({ agent: on.agent })
+  assert.equal(record.disposed, true, '关闭后撤销注册')
+  const none = subagentHarness({ noService: true })
+  assert.equal(none.toolRegistrations.some(r => r.def.name === 'compact_subagent'), false, '无 subagents 服务 → 不注册')
+})
+
+test('compact_subagent：子代理登记——subagent/start 记名称与父，subagent/end 现测压力并向父投读数', async () => {
+  const h = subagentHarness({ childTokens: 72000 })
+  assert.ok(traceEvents(h.traceStart).some(e => e.ev === 'subagent-registered' && e.name === 'worker' && e.parentSessionId === h.sid))
+  await h.listeners['subagent/end']({ id: h.childSid, parentSessionId: h.sid, provider: 'spawn', local: true, stopReason: 'completed' })
+  const settled = traceEvents(h.traceStart).find(e => e.ev === 'subagent-settled')
+  assert.ok(settled)
+  assert.equal(settled.used, 72000)
+  assert.equal(settled.occupancy, 0.72)
+  // 读数上报进父的 next-step（inject，不唤醒）
+  assert.equal(h.agent.injects.length, 1)
+  assert.match(h.agent.injects[0].content[0].text, /Subagent worker finished a turn\. Context usage: 72%/)
+  assert.equal(h.agent.injects[0].source.kind, 'refuse-compaction:subagent-notice')
+})
+
+test('compact_subagent：门控与参数校验——功能关闭 / 无意图 / 未知子代理 / 越出子代理树 → error', async () => {
+  const h = subagentHarness()
+  const tool = toolOf(h).def
+  const exec = { agent: h.agent, signal: new AbortController().signal }
+  h.config.guidedCompaction = cell(false)
+  const gated = await tool.execute({ agent: 'worker', intent: 'x' }, exec)
+  assert.equal(gated.outcome, 'error')
+  assert.match(gated.error, /未开启/)
+  h.config.guidedCompaction = cell(true)
+  assert.match((await tool.execute({ agent: 'worker', intent: '   ' }, exec)).error, /intent is required/)
+  assert.match((await tool.execute({ agent: '', intent: 'x' }, exec)).error, /agent is required/)
+  const stranger = await tool.execute({ agent: 'stranger', intent: 'x' }, exec)
+  assert.equal(stranger.outcome, 'error')
+  assert.match(stranger.error, /不是本会话启动的子代理/)
+  assert.equal(h.engine.nowCalls.length, 0, '校验失败绝不压缩')
+})
+
+test('compact_subagent：子代理空闲（回合之间）→ 立即带意图压缩；不写 allowOnceTurn；返回压缩后读数', async () => {
+  const h = subagentHarness({ childTokens: 72000, tier: 'forbid' })
+  const tool = toolOf(h).def
+  const value = await tool.execute({ agent: 'worker', intent: '重点保留接口签名与测试结论' }, { agent: h.agent, signal: new AbortController().signal })
+  assert.equal(value.outcome, 'compacted')
+  assert.equal(h.engine.nowCalls.length, 1)
+  assert.equal(h.engine.nowCalls[0].agent, h.child)
+  const guide = JSON.stringify(h.engine.summarizeCalls[0].input.messages)
+  assert.match(guide, /重点保留接口签名与测试结论/, '主模型写的意图注入摘要')
+  // 特殊压缩不放行子代理之后的自动压缩：forbid 档下子代理的压力压缩仍被拦截
+  h.ctx.tokenMeter.measure = () => ({ totalTokens: 85000 })
+  h.listeners['agent/pre-step']({ agent: h.child, messages: [], turn: 0, step: 0, signal: new AbortController().signal, modelSelection: { provider: 'test-provider', model: 'test-model' } }, () => 'next')
+  await new Promise(r => setTimeout(r, 0))
+  const blocked = await h.engine.compactIfNeeded(h.child, 'pressure', new AbortController().signal)
+  assert.equal(blocked, null, 'forbid 档下自动压缩仍被拦截')
+  assert.ok(traceEvents(h.traceStart).some(e => e.ev === 'compaction-blocked' && e.sessionId === h.childSid && e.why === 'forbid'))
+  const rendered = tool.output.render({ agent: 'worker' }, value)
+  assert.match(rendered[0].text, /已按你的意图压缩子代理 worker/)
+})
+
+test('compact_subagent：子代理回合中 → 意图排队，返回 queued；子代理下一个 pre-step 回合内压缩并保留最近 2 步', async () => {
+  const h = subagentHarness({ childTokens: 72000, childStatus: 'running', childSurfaceEvents: childThreeTurnSurface() })
+  const tool = toolOf(h).def
+  const value = await tool.execute({ agent: 'worker', intent: '保留任务 2 的结论' }, { agent: h.agent, signal: new AbortController().signal })
+  assert.equal(value.outcome, 'queued')
+  assert.equal(h.engine.nowCalls.length, 0, '回合中不调 compactNow')
+  assert.equal(h.engine.regionCalls.length, 0, '尚未到步骤边界')
+  // 子代理下一个 pre-step：消费排队意图（回合内 compactRegion）
+  await h.listeners['agent/pre-step'](
+    { agent: h.child, messages: [], turn: 3, step: 2, signal: new AbortController().signal, modelSelection: { provider: 'test-provider', model: 'test-model' } },
+    () => ({ kind: 'enter' }),
+  )
+  assert.equal(h.engine.regionCalls.length, 1, '回合内压缩一次')
+  // 保留最近 2 个 step（turn 2 step 1、turn 3 step 1）→ 压缩区间止于 seq 4 之前 = [2,3]
+  assert.deepEqual(h.engine.regionCalls[0], { start: 2, end: 3 })
+  const guide = JSON.stringify(h.engine.summarizeCalls.at(-1).input.messages)
+  assert.match(guide, /保留任务 2 的结论/)
+  assert.ok(traceEvents(h.traceStart).some(e => e.ev === 'subagent-compact' && e.outcome === 'compacted' && e.via === 'compactRegion'))
+  const rendered = tool.output.render({}, value)
+  assert.match(rendered[0].text, /意图已排队/)
+})
+
+test('compact_subagent：排队意图在 subagent/end 时若子代理已空闲 → 立即 compactNow', async () => {
+  const h = subagentHarness({ childTokens: 72000, childStatus: 'running' })
+  const tool = toolOf(h).def
+  const value = await tool.execute({ agent: 'worker', intent: '保留结论' }, { agent: h.agent, signal: new AbortController().signal })
+  assert.equal(value.outcome, 'queued')
+  h.child.status = 'idle'
+  await h.listeners['subagent/end']({ id: h.childSid, parentSessionId: h.sid, provider: 'spawn', local: true, stopReason: 'completed' })
+  await new Promise(r => setTimeout(r, 0))
+  assert.equal(h.engine.nowCalls.length, 1, '空闲后立即压缩')
+  assert.match(JSON.stringify(h.engine.summarizeCalls[0].input.messages), /保留结论/)
+})
+
+test('compact_subagent：已释放（冷）子代理 → 排队，不报错；已有未过期排队意图时拒绝覆盖', async () => {
+  const h = subagentHarness({ childTokens: 72000 })
+  const tool = toolOf(h).def
+  const exec = { agent: h.agent, signal: new AbortController().signal }
+  // 模拟已释放：宿主发 agent/disposed（插件清掉 sessionAgents 引用），注册表里也没有子 agent
+  h.listeners['agent/disposed']({ agent: h.child })
+  h.agents.delete(h.childSid)
+  const value = await tool.execute({ agent: 'worker', intent: '第一条意图' }, exec)
+  assert.equal(value.outcome, 'queued')
+  assert.ok(traceEvents(h.traceStart).some(e => e.ev === 'subagent-compact' && e.why === 'released'))
+  // 子代理冷恢复（新的 agent 实例，同一会话 id）且空闲：已有未过期排队意图 → 拒绝覆盖
+  h.agents.set(h.childSid, h.child)
+  const dup = await tool.execute({ agent: 'worker', intent: '第二条意图' }, exec)
+  assert.equal(dup.outcome, 'error')
+  assert.match(dup.error, /已有一条排队中的意图/)
+})
+
+test('compact_subagent：排队压缩失败 → 保留意图重试一次，再失败丢弃并 trace', async () => {
+  const engine = makeEngine({ failRegion: new Error('summary boom') })
+  const h = subagentHarness({ childTokens: 72000, childStatus: 'running', childSurfaceEvents: childThreeTurnSurface(), engine })
+  const tool = toolOf(h).def
+  await tool.execute({ agent: 'worker', intent: '保留' }, { agent: h.agent, signal: new AbortController().signal })
+  const step = () => h.listeners['agent/pre-step'](
+    { agent: h.child, messages: [], turn: 3, step: 2, signal: new AbortController().signal, modelSelection: { provider: 'test-provider', model: 'test-model' } },
+    () => ({ kind: 'enter' }),
+  )
+  await step()
+  assert.equal(engine.regionCalls.length, 1)
+  const fails = traceEvents(h.traceStart).filter(e => e.ev === 'subagent-compact-fail')
+  assert.equal(fails.length, 1)
+  assert.equal(fails[0].dropped, false, '首次失败保留意图')
+  await step()
+  assert.equal(engine.regionCalls.length, 2, '重试一次')
+  const fails2 = traceEvents(h.traceStart).filter(e => e.ev === 'subagent-compact-fail')
+  assert.equal(fails2[1].dropped, true, '第二次失败丢弃')
+  await step()
+  assert.equal(engine.regionCalls.length, 2, '丢弃后不再尝试')
+})
+
+test('最终防线联动：子代理触发最终防线 → steer 唤醒父代理并提示用 compact_subagent；普通会话不通知', async () => {
+  const h = subagentHarness({ childTokens: 93000, finalDefense: true, finalDefenseTokens: 8000 })
+  h.listeners['agent/pre-step']({ agent: h.child, messages: [], turn: 0, step: 0, signal: new AbortController().signal, modelSelection: { provider: 'test-provider', model: 'test-model' } }, () => 'next')
+  await new Promise(r => setTimeout(r, 0))
+  h.listeners['agent/assistant-stream']({
+    agent: h.child,
+    frame: { type: 'start', attemptId: 'a1', revision: 1, turn: 1, step: 1 },
+  })
+  h.listeners['agent/assistant-stream']({
+    agent: h.child,
+    frame: { type: 'chunk', attemptId: 'a1', revision: 2, index: 0, time: 1, chunk: { type: 'block-start', index: 0, blockType: 'reasoning' } },
+  })
+  h.listeners['agent/assistant-stream']({
+    agent: h.child,
+    frame: { type: 'chunk', attemptId: 'a1', revision: 3, index: 1, time: 1, chunk: { type: 'reasoning-delta', index: 0, text: '想' } },
+  })
+  assert.equal(h.child.steers.length, 1, '子代理自己收到最终防线提醒')
+  assert.equal(h.agent.steers.length, 1, '父代理被 steer 唤醒')
+  assert.match(h.agent.steers[0].content[0].text, /Subagent worker hit the final-defense threshold/)
+  assert.match(h.agent.steers[0].content[0].text, /compact_subagent/)
+  assert.equal(h.agent.steers[0].source.kind, 'refuse-compaction:subagent-notice')
+  assert.ok(traceEvents(h.traceStart).some(e => e.ev === 'subagent-defense-notice' && e.delivered === true))
+  // 普通会话（未登记为子代理）触发最终防线：不投任何父通知
+  const plain = mockHarness({ tokens: 93000, contextWindow: 100000, finalDefense: true, finalDefenseTokens: 8000 })
+  await preStep(plain, 1)
+  thinkFrames(plain)
+  assert.equal(plain.agent.steers.length, 1)
+  assert.ok(!traceEvents(plain.traceStart).some(e => e.ev === 'subagent-defense-notice'))
+})
+
+test('子代理上下文消息不算用户插话：pre-step 收到它时不触发 user-input 取消预热', async () => {
+  const h = subagentHarness({ autoResume: 'continue', warmup: true })
+  const notice = { id: 'n1', role: 'user', content: [{ type: 'text', text: 'x' }], source: { kind: 'refuse-compaction:subagent-notice', form: 'notice' } }
+  await preStep(h, 2, [notice])
+  assert.ok(!traceEvents(h.traceStart).some(e => e.ev === 'warmup-skip' && e.reason === 'user-input'), '子代理消息不触发 user-input 取消')
+  // 对照：真实用户消息会取消
+  const user = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'x' }], source: { kind: 'user' } }
+  h.listeners['agent/pre-step']({ agent: h.agent, messages: [user], turn: 3, step: 1, signal: new AbortController().signal, modelSelection: { provider: 'test-provider', model: 'test-model' } }, () => ({ kind: 'enter' }))
+})
+
+test('回归（真机时序）：turn-stopping 缓存读数 → agent/disposed → subagent/end 仍能上报占用并解释 released', async () => {
+  const h = subagentHarness({ childTokens: 72000 })
+  // 1) 回合关闭前：子代理仍存活，turn-stopping 采样并缓存读数
+  h.listeners['agent/turn-stopping']({ agent: h.child, turn: 1, signal: new AbortController().signal })
+  const reading = traceEvents(h.traceStart).find(e => e.ev === 'subagent-reading')
+  assert.ok(reading, 'turn-stopping 记录 subagent-reading')
+  assert.equal(reading.sessionId, h.childSid)
+  assert.equal(reading.used, 72000)
+  assert.equal(reading.window, 100000)
+  assert.equal(reading.occupancy, 0.72)
+  assert.equal(reading.remaining, 28000)
+  // 2) DSH 真实释放顺序：先销毁 agent（agent/disposed），再发 subagent/end
+  h.agents.delete(h.childSid)
+  h.listeners['agent/disposed']({ agent: h.child })
+  await h.listeners['subagent/end']({ id: h.childSid, parentSessionId: h.sid, provider: 'spawn', local: true, stopReason: 'completed' })
+  const settled = traceEvents(h.traceStart).find(e => e.ev === 'subagent-settled')
+  assert.equal(settled.used, 72000, '释放后仍从缓存上报已用 token')
+  assert.equal(settled.occupancy, 0.72)
+  assert.equal(settled.remaining, 28000)
+  assert.equal(settled.readingSource, 'cached')
+  assert.equal(h.agent.injects.length, 1, '父代理收到上下文占用通知')
+  assert.match(h.agent.injects[0].content[0].text, /Subagent worker finished a turn\. Context usage: 72%/)
+  assert.ok(traceEvents(h.traceStart).some(e => e.ev === 'subagent-usage-notice' && e.occupancy === 0.72))
+  // 3) 释放后调用工具：明确返回 released 原因与解释（不是「正在回合中」）
+  const tool = toolOf(h).def
+  const value = await tool.execute({ agent: 'worker', intent: '保留接口结论' }, { agent: h.agent, signal: new AbortController().signal })
+  assert.equal(value.outcome, 'queued')
+  assert.equal(value.reason, 'released')
+  assert.equal(value.usedTokens, 72000, '工具结果也带上释放前的读数')
+  const rendered = tool.output.render({}, value)[0].text
+  assert.match(rendered, /已结束并被 DSH 释放/)
+  assert.match(rendered, /新任务进入模型之前/)
+  assert.doesNotMatch(rendered, /正在回合中/)
+})
+
+test('回归：已释放子代理的排队意图在它被新任务唤醒后的首个 pre-step 执行（意图注入、保留最近 2 步、不受改档清空影响）', async () => {
+  const h = subagentHarness({ childTokens: 72000 })
+  h.listeners['agent/turn-stopping']({ agent: h.child, turn: 1, signal: new AbortController().signal })
+  h.agents.delete(h.childSid)
+  h.listeners['agent/disposed']({ agent: h.child })
+  await h.listeners['subagent/end']({ id: h.childSid, parentSessionId: h.sid, provider: 'spawn', local: true, stopReason: 'completed' })
+  const tool = toolOf(h).def
+  const queued = await tool.execute({ agent: 'worker', intent: '保留任务2的接口结论' }, { agent: h.agent, signal: new AbortController().signal })
+  assert.equal(queued.reason, 'released')
+  // 改档会清空 sessionStates：排队意图存在登记行上，不应丢失
+  h.config.tier = cell('forbid')
+  // 模拟子代理收到新任务被恢复：同一会话 id、新的活 agent（仍在同一棵树的注册表里）
+  h.agents.set(h.childSid, h.child)
+  h.child.status = 'running'
+  h.child.session.surface.nodes = childThreeTurnSurface().map(e => e.seq)
+  const log = new Map(childThreeTurnSurface().map(e => [e.seq, e]))
+  h.child.session.eventAt = (seq) => log.get(seq)
+  h.listeners['agent/created']({ agent: h.child })
+  const returned = await h.listeners['agent/pre-step'](
+    { agent: h.child, messages: [{ id: 'new-task', role: 'user', content: [{ type: 'text', text: '新任务' }], source: { kind: 'agent-message' } }], turn: 2, step: 1, signal: new AbortController().signal, modelSelection: { provider: 'test-provider', model: 'test-model' } },
+    () => ({ kind: 'enter' }),
+  )
+  assert.deepEqual(returned, { kind: 'enter' }, 'pre-step 决策照常透传，不被压缩吞掉')
+  assert.equal(h.engine.regionCalls.length, 1, '已释放子代理被唤醒后的首个 pre-step 执行回合内压缩')
+  assert.deepEqual(h.engine.regionCalls[0], { start: 2, end: 3 }, '保留最近 2 个步（turn 2、turn 3），只压更早的 turn 1')
+  const guide = JSON.stringify(h.engine.summarizeCalls.at(-1).input.messages)
+  assert.match(guide, /保留任务2的接口结论/, '主模型写的意图注入了摘要请求')
+  const done = traceEvents(h.traceStart).find(e => e.ev === 'subagent-compact' && e.outcome === 'compacted' && e.via === 'compactRegion')
+  assert.ok(done, 'trace 记录实际执行成功')
+  assert.equal(done.armed === true, false)
+  // 再次 pre-step 不会重复压缩（排队已清）
+  await h.listeners['agent/pre-step'](
+    { agent: h.child, messages: [], turn: 2, step: 2, signal: new AbortController().signal, modelSelection: { provider: 'test-provider', model: 'test-model' } },
+    () => ({ kind: 'enter' }),
+  )
+  assert.equal(h.engine.regionCalls.length, 1, '不重复执行')
+})
+
+test('子代理压缩工具开关：schema 默认开启；意图注入开启且开关为 true 才注册；关闭即撤销且执行报错；缺省视为开', async () => {
+  const cfg = Config({})
+  assert.equal(typeof cfg.subagentCompactTool.get, 'function', 'subagentCompactTool 是 volatile 活单元格')
+  assert.equal(cfg.subagentCompactTool.get(), true, '默认开启')
+  assert.equal(cfg.guidedCompaction.get(), false, '总开关仍默认关闭')
+  assert.equal(cfg.guidedKeepRounds.get(), 1, '最近 N 轮参考不受影响')
+  const toolOff = subagentHarness({ guidedCompaction: true, subagentCompactTool: false })
+  assert.equal(toolOff.toolRegistrations.some(r => r.def.name === 'compact_subagent'), false, '子开关关闭 → 不注册工具')
+  const guidedOff = subagentHarness({ guidedCompaction: false, subagentCompactTool: true })
+  assert.equal(guidedOff.toolRegistrations.some(r => r.def.name === 'compact_subagent'), false, '总开关关闭 → 子开关为开也不注册')
+  const on = subagentHarness({ guidedCompaction: true })
+  const record = toolOf(on)
+  assert.equal(record.def.name, 'compact_subagent')
+  const before = await callRoute(on, '/refuse-compaction/state.json', { query: `sessionId=${on.sid}&turn=1` })
+  assert.equal(before.json.guide.subagentCompactTool, true, 'state.json 反映子开关开启')
+  // 运行中关闭子开关：下一次对账撤销工具；即使还持有旧定义，执行也拒绝
+  on.config.subagentCompactTool = cell(false)
+  on.listeners['agent/created']({ agent: on.agent })
+  assert.equal(record.disposed, true, '关闭子开关后撤销注册')
+  const after = await callRoute(on, '/refuse-compaction/state.json', { query: `sessionId=${on.sid}&turn=1` })
+  assert.equal(after.json.guide.subagentCompactTool, false, 'state.json 反映子开关关闭')
+  const refused = await record.def.execute({ agent: 'worker', intent: '保留' }, { agent: on.agent, signal: new AbortController().signal })
+  assert.equal(refused.outcome, 'error')
+  assert.match(refused.error, /子代理压缩工具.*已关闭/)
+  assert.equal(on.engine.nowCalls.length, 0, '关闭后绝不执行压缩')
+  // 配置里没有这个字段（旧 profile / undefined）→ 视为开
+  const omitted = subagentHarness({ guidedCompaction: true })
+  omitted.config.subagentCompactTool = undefined
+  omitted.listeners['agent/created']({ agent: omitted.agent })
+  assert.ok(omitted.toolRegistrations.some(r => r.def.name === 'compact_subagent'), '缺省字段视为开启')
+})
+
+test('子代理压缩工具开关：关闭总开关或子开关后，已排队的意图在下一个 pre-step 作废且不再恢复', async () => {
+  for (const [label, mutate, why] of [
+    ['子开关关闭', (h) => { h.config.subagentCompactTool = cell(false) }, 'tool-disabled'],
+    ['总开关关闭', (h) => { h.config.guidedCompaction = cell(false) }, 'guided-disabled'],
+  ]) {
+    const h = subagentHarness({ childTokens: 72000, childStatus: 'running', childSurfaceEvents: childThreeTurnSurface() })
+    const tool = toolOf(h).def
+    const queued = await tool.execute({ agent: 'worker', intent: '保留结论' }, { agent: h.agent, signal: new AbortController().signal })
+    assert.equal(queued.outcome, 'queued')
+    mutate(h)
+    const runChildStep = (step) => h.listeners['agent/pre-step'](
+      { agent: h.child, messages: [], turn: 1, step, signal: new AbortController().signal, modelSelection: { provider: 'test-provider', model: 'test-model' } },
+      () => ({ kind: 'enter' }),
+    )
+    await runChildStep(2)
+    assert.equal(h.engine.regionCalls.length, 0, label + '：排队意图不执行')
+    const dropped = traceEvents(h.traceStart).find(e => e.ev === 'subagent-compact' && e.outcome === 'dropped')
+    assert.ok(dropped, label + '：记录 dropped')
+    assert.equal(dropped.why, why)
+    // 再打开开关：已作废的意图不会复活
+    h.config.subagentCompactTool = cell(true)
+    h.config.guidedCompaction = cell(true)
+    await runChildStep(3)
+    assert.equal(h.engine.regionCalls.length, 0, label + '：重新开启后旧意图不复活')
+  }
 })

@@ -236,7 +236,7 @@ test('Section 默认态：基础字段都在；实验功能与自动恢复默认
     assert.ok(found.ids.has(`refuse-compaction.${key}`), `缺少字段 ${key}`)
   }
   for (const key of [
-    'guidedKeepRoundsLabel', 'autoResumeMaxLabel', 'autoResumeMinTailLabel',
+    'guidedKeepRoundsLabel', 'subagentCompactToolLabel', 'autoResumeMaxLabel', 'autoResumeMinTailLabel',
     'warmupModelsLabel', 'contextAwareModelsLabel', 'contextAwareToolLabel', 'contextAwareNoteLabel',
     'finalDefenseModelsLabel', 'finalDefensePercentLabel', 'finalDefenseTokensLabel', 'finalDefenseNoteLabel',
   ]) {
@@ -381,6 +381,7 @@ test('Section 条件显示：四个功能彼此独立，只显示已开启功能
   assert.equal(s.found.ids.has('refuse-compaction.finalDefenseModelsLabel'), false)
   assert.equal(s.found.ids.has('refuse-compaction.autoResumeMaxLabel'), false)
   assert.equal(s.found.ids.has('refuse-compaction.guidedKeepRoundsLabel'), false)
+  assert.equal(s.found.ids.has('refuse-compaction.subagentCompactToolLabel'), false)
   for (const key of ['warmup', 'contextAware', 'finalDefense', 'guidedCompaction']) {
     const sw = s.switchFor(key + 'Label')
     assert.ok(sw, '开关仍显示：' + key)
@@ -399,6 +400,7 @@ test('Section：压缩意图注入开关默认关，默认隐藏最近 N 轮参�
   assert.ok(injection, '「压缩意图注入」开关存在')
   assert.equal(injection.node.props['aria-checked'], false, '实验功能默认关闭')
   assert.equal(inputFor('guidedKeepRoundsLabel'), undefined, '关闭时不显示它的子选项（回到 v0.3.1 的设置页功能面）')
+  assert.equal(switchFor('subagentCompactToolLabel'), undefined, '关闭时也不显示「子代理压缩工具」子开关')
   injection.node.props.onClick()
   assert.deepEqual(harness.setCalls.at(-1), ['guidedCompaction', true], '开关写回 guidedCompaction=true')
   // 开启后的设置快照 → 子选项出现
@@ -419,6 +421,39 @@ test('Section：压缩意图注入开关默认关，默认隐藏最近 N 轮参�
     }
   }
   assert.ok(exports.MESSAGES.zh.guidedCompactionLabel.includes('压缩意图注入'))
+})
+
+test('Section：压缩意图注入子项「子代理压缩工具」——仅总开关开启时可见、默认开、切换写回、词典齐全', () => {
+  // 总开关关闭：子开关隐藏（即使保存值是 true）
+  const gatedOff = sectionWith({ guidedCompaction: false, subagentCompactTool: true })
+  assert.equal(gatedOff.switchFor('subagentCompactToolLabel'), undefined, '总开关关闭 → 子开关不可见')
+  // 总开关开启、字段缺省 → 默认开
+  const on = sectionWith({ guidedCompaction: true })
+  const sw = on.switchFor('subagentCompactToolLabel')
+  assert.ok(sw, '总开关开启后显示「子代理压缩工具」开关（与最近 N 轮参考同一显示条件）')
+  assert.equal(sw.node.props['aria-checked'], true, '默认开启（配置缺省视为 true）')
+  sw.node.props.onClick()
+  assert.deepEqual(on.harness.setCalls.at(-1), ['subagentCompactTool', false], '点击开启态写回 false')
+  // 已保存 false → 显示关闭，点击写回 true
+  const off = sectionWith({ guidedCompaction: true, subagentCompactTool: false })
+  const swOff = off.switchFor('subagentCompactToolLabel')
+  assert.ok(swOff)
+  assert.equal(swOff.node.props['aria-checked'], false, '显式 false → 关闭态')
+  swOff.node.props.onClick()
+  assert.deepEqual(off.harness.setCalls.at(-1), ['subagentCompactTool', true], '点击关闭态写回 true')
+  // 子开关排在最近 N 轮参考附近且不与它冲突：两者同时可见
+  assert.ok(on.inputFor('guidedKeepRoundsLabel'), '最近 N 轮参考仍在')
+  assert.ok(on.switchFor('subagentCompactToolLabel'), '子代理压缩工具开关同时存在')
+  // 词典：两个语言都有且键集合一致
+  const dicts = on.loaded.exports.MESSAGES
+  for (const locale of ['zh', 'en']) {
+    for (const key of ['subagentCompactToolLabel', 'subagentCompactToolDesc']) {
+      assert.ok(typeof dicts[locale][key] === 'string' && dicts[locale][key].length > 0, locale + ' 词典缺 ' + key)
+    }
+  }
+  assert.ok(dicts.zh.subagentCompactToolLabel.includes('子代理压缩工具'))
+  assert.ok(dicts.zh.subagentCompactToolDesc.includes('compact_subagent'))
+  assert.deepEqual(Object.keys(dicts.zh).sort(), Object.keys(dicts.en).sort())
 })
 
 test('Section 加载态 / 不可用态给出提示', () => {
