@@ -1,7 +1,7 @@
 {
   "name": "dsh-better-compaction-for-local",
   "description": "DeepSeek Harness (DSH) plugin for controlling automatic context compaction: four control tiers, intent-guided summaries, and parent-managed subagent compaction. | 控制 DeepSeek Harness（DSH）自动上下文压缩的插件：四档控制、按保留意图引导摘要，并支持由主模型管理子代理压缩。",
-  "version": "0.4.20",
+  "version": "0.5.0",
   "type": "module",
   "main": "lib/index.js",
   "exports": {
@@ -44,7 +44,7 @@
         "@deepseek-ai/dsh-client-ui-settings"
       ]
     },
-    "verifiedWith": "0.3.0-rc.4"
+    "verifiedWith": "0.4.0-rc.1"
   },
   "peerDependencies": {
     "@deepseek-ai/dsh-client-ui-settings": ">=0.2.0-rc.2 || >=0.2.1-0 || >=0.2.2-0",

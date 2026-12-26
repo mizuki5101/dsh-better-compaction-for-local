@@ -19,7 +19,7 @@ import path from 'node:path'
 const TEST_TMP = mkdtempSync(path.join(tmpdir(), 'refuse-compaction-test-'))
 const TRACE_PATH = path.join(TEST_TMP, 'trace.ndjson')
 process.env.DSH_REFUSE_COMPACTION_TRACE = TRACE_PATH
-const { apply, Config, selectOverflowCandidates, checkOverflowFeasibility, patchEngine } = await import('../lib/index.js')
+const { apply, Config, selectOverflowCandidates, checkOverflowFeasibility, patchEngine, inject } = await import('../lib/index.js')
 
 const BRIDGE = Symbol.for('dsh.exa-distill.bridge')
 
@@ -80,11 +80,26 @@ function makeConfig({ tier = 'off', spareOverflow = false, overflowTakeover = fa
   }
 }
 
+/** DSH 0.4.0-rc.1 解析后的 compaction-basic 默认配置（mock 引擎的活 config）。 */
+const DEFAULT_ENGINE_CONFIG = {
+  thresholdRatio: 0.9,
+  headroomTokens: 32768,
+  maxTokens: 65536,
+  minSummaryTokens: 16384,
+  maxPressureFailures: 3,
+  maxOverflowRetries: 1,
+  modelPolicies: [],
+  summarizationProvider: '',
+  summarizationModel: '',
+}
+
 /**
  * mock CompactionEngine：记录三方法调用；compactIfNeeded('pressure') 内部
  * this.compactPressure（与 basic 引擎同款内部形态，检验包装幂等）。
+ * config 默认给出 0.4.0-rc.1 解析后的默认配置；显式传 config: null 模拟读不到 config。
  */
 function makeEngine({ result = null, failIfNeeded = false, failNow, failRegion, summarizeOnNow = false, summarizeInput, config } = {}) {
+  const resolvedConfig = config === null ? undefined : { ...DEFAULT_ENGINE_CONFIG, ...(config ?? {}) }
   // 摘要输入可注入：默认给一段与两个回合表面无关的 history（不含真实用户回合 → 不会触发最近轮参考）。
   const inputForSummary = (range) => {
     if (typeof summarizeInput === 'function') return summarizeInput(range)
@@ -97,9 +112,8 @@ function makeEngine({ result = null, failIfNeeded = false, failNow, failRegion, 
     regionCalls: [],
     summarizeCalls: [],
     result,
-    // 真实 BasicCompactionEngine 的公开 readonly config（原生摘要 maxTokens 等）；
-    // 不传 = 无 config（插件按保守回退值处理）
-    ...(config === undefined ? {} : { config }),
+    // 真实 BasicCompactionEngine 的公开 readonly config（阈值/原生摘要 maxTokens 等）
+    ...(resolvedConfig === undefined ? {} : { config: resolvedConfig }),
     async compactIfNeeded(agent, trigger, signal) {
       engine.ifNeededCalls.push({ trigger })
       if (failIfNeeded) throw new Error('boom from original')
@@ -156,10 +170,11 @@ function mockHarness({
   guidedCompaction = false,
   guidedKeepRounds = 1,
   subagentCompactTool = true,
-  engine = makeEngine(),
+  engine,
+  engineConfig,
+  legacyHost = false,
   compactionMissing = false,
   tierThrows = false,
-  policyRow,
   fence,
   autoResume = 'off',
   autoResumeMax = 2,
@@ -184,6 +199,7 @@ function mockHarness({
   finalDefenseNote,
 } = {}) {
   const traceStart = readTrace().length
+  const activeEngine = engine ?? makeEngine({ config: engineConfig === null ? null : engineConfig })
   const listeners = {}
   const routes = new Map()
   const promptContexts = []
@@ -199,15 +215,7 @@ function mockHarness({
     // 桌面组合没有全局 compaction 服务：引擎按 preset 作用域经 serviceFor 解析
     ...(compactionMissing ? {} : {
       agentPresets: {
-        serviceFor: (agent, name) => (name === 'compaction' ? engine : undefined),
-      },
-    }),
-    // loader 入口树（F2：直读 dsh-compaction-policy 行的活配置，零对方改动）
-    ...(policyRow === undefined ? {} : {
-      loader: {
-        store: {
-          row1: { options: { id: 'compaction-policy', name: 'dsh-compaction-policy', config: policyRow } },
-        },
+        serviceFor: (agent, name) => (name === 'compaction' ? activeEngine : undefined),
       },
     }),
     tokenMeter: {
@@ -237,7 +245,11 @@ function mockHarness({
     ...(fence === undefined ? {} : { connection: fence }),
     get(name) {
       if (name === 'toolResultPruner' && pruner !== undefined) return pruner
-      return name === 'connection' && fence !== undefined ? fence : undefined
+      if (name === 'connection' && fence !== undefined) return fence
+      // 阈值公式能力探测：0.4.0-alpha.2+ 有 std:timer、没有旧 timer；legacyHost 反过来。
+      if (name === 'std:timer') return legacyHost ? undefined : {}
+      if (name === 'timer') return legacyHost ? {} : undefined
+      return undefined
     },
     inject(deps, cb) {
       const names = [...deps]
@@ -349,7 +361,7 @@ function mockHarness({
   // 自动探针：触发一次包装安装（turn=0 → 不记回合、不武装临时窗），
   // 模拟真实时序里 pre-step 先于首次压缩尝试。显式 preStep 调用保持幂等。
   listeners['agent/pre-step']({ agent, messages: [], turn: 0, step: 0, signal: new AbortController().signal, modelSelection: { provider: 'test-provider', model: 'test-model' } }, () => 'next')
-  return { ctx, engine, listeners, routes, session, agent, config, traceStart, sid, promptContexts, commands, toolRegistrations, appendLogEvent }
+  return { ctx, engine: activeEngine, listeners, routes, session, agent, config, traceStart, sid, promptContexts, commands, toolRegistrations, appendLogEvent }
 }
 
 /* --- 事件驱动辅助（对齐真实触发点：pre-step / turn-stopping / 三调用点） --- */
@@ -378,9 +390,29 @@ function attemptSwitch(h) {
   return h.engine.compactPressure(h.agent, { config: { provider: 'test-provider', model: 'other-model' } }, new AbortController().signal, true)
 }
 
-/** 溢出恢复触发点（agent/request-error → compactIfNeeded('context-overflow')）。 */
+/** 溢出恢复触发点（agent/request-finish → compactIfNeeded('context-overflow')）。 */
 function attemptOverflow(h) {
   return h.engine.compactIfNeeded(h.agent, 'context-overflow', new AbortController().signal)
+}
+
+/** 模拟 agent/assistant-stream 的 finish 帧（DSH 0.4 截断判定的数据源）。 */
+function emitAssistantFinish(h, reason) {
+  const listener = h.listeners['agent/assistant-stream']
+  assert.ok(listener, 'apply 未注册 agent/assistant-stream')
+  listener({
+    agent: h.agent,
+    frame: { type: 'chunk', attemptId: 'attempt-1', revision: 1, index: 0, time: Date.now(), chunk: { type: 'finish', reason } },
+  })
+}
+
+/** 模拟新一轮响应的 start 帧（清空上一次 finish 记录）。 */
+function emitAssistantStart(h) {
+  const listener = h.listeners['agent/assistant-stream']
+  assert.ok(listener, 'apply 未注册 agent/assistant-stream')
+  listener({
+    agent: h.agent,
+    frame: { type: 'start', attemptId: 'attempt-1', revision: 0, turn: 1, step: 1 },
+  })
 }
 
 async function callRoute(h, routePath, { method = 'GET', query = '', headers, body } = {}) {
@@ -885,7 +917,7 @@ test('state.json：promptBar=false 上报（客户端据此不渲染提示条）
 })
 
 /* -------------------------------------------------------------------------- */
-/* F1 压力快照 / F2 compaction-policy 桥                                        */
+/* F1 压力快照：压缩点直接读活引擎 config（不再依赖 dsh-compaction-policy）      */
 /* -------------------------------------------------------------------------- */
 
 test('state.json v2：现算压力快照（占用/token/窗口/压缩点/生效比例）', async () => {
@@ -894,108 +926,88 @@ test('state.json v2：现算压力快照（占用/token/窗口/压缩点/生效�
   const s = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=1` })
   assert.equal(s.json.occupancyTokens, 162000)
   assert.equal(s.json.contextWindow, 262144)
-  assert.equal(s.json.compactionPoint, Math.floor(262144 * 0.8), '桥缺席 → 内置默认 0.8')
-  assert.equal(s.json.effectiveRatio, Math.floor(262144 * 0.8) / 262144)
+  const expected = Math.floor(Math.min(262144 * 0.9, 262144 - 32768))
+  assert.equal(s.json.compactionPoint, expected, '读活引擎默认配置（0.9 / 32768，不扣输出预留）')
+  assert.equal(s.json.effectiveRatio, expected / 262144)
   assert.equal(s.json.occupancy, 162000 / 262144)
 })
 
-test('F2 直读 loader 行：compaction-policy 活配置修正压缩点（示例 0.75/0 形态）', async () => {
-  const h = mockHarness({ tier: 'off', tokens: 162000, contextWindow: 262144, policyRow: { enabled: true, triggerRatio: 0.75, headroomTokens: 0 } })
-  await preStep(h, 1)
-  const s = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=1` })
-  // floor(min(0.75×262144, 262144−0−0)) = 196608
-  assert.equal(s.json.compactionPoint, 196608, '按策略行修正压缩点')
-  assert.equal(s.json.effectiveRatio, 196608 / 262144)
-  // 字段缺省 → 归一化默认（headroomTokens 缺省 24576，字面 0 合法）
-  const h2 = mockHarness({ tier: 'off', tokens: 0, contextWindow: 262144, policyRow: { enabled: true } })
-  preStep(h2, 1)
-  const s2 = await callRoute(h2, '/refuse-compaction/state.json', { query: `sessionId=${h2.sid}&turn=1` })
-  assert.equal(s2.json.compactionPoint, Math.floor(Math.min(262144 * 0.8, 262144 - 24576)), '未设字段用 compaction-policy 缺省')
-})
-
-test('F2 直读 v0.2.8：entries() 递归（组内子行）+ fiber 活配置优先于行原始值', async () => {
+test('压缩点读活引擎 config：thresholdRatio / headroomTokens + modelPolicies 精确覆盖', async () => {
   const W = 262144
-  // 行嵌在组内子树：loader.entries() 官方递归遍历能找到（平铺 store 扫描漏掉的真实形态）
-  const nested = { options: { id: 'compaction-policy', name: 'dsh-compaction-policy', config: { enabled: true, triggerRatio: 0.3, headroomTokens: 0 } } }
-  const h = mockHarness({ tier: 'off', tokens: 39322, contextWindow: W })
-  h.ctx.loader = {
-    store: {},
-    entries: function * () { yield nested },
-  }
+  const h = mockHarness({ tier: 'off', tokens: 162000, contextWindow: W, engineConfig: { thresholdRatio: 0.75, headroomTokens: 0 } })
   await preStep(h, 1)
   const s = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=1` })
-  assert.equal(s.json.compactionPoint, Math.floor(W * 0.3), 'entries() 递归找到组内行（0.3 生效）')
-
-  // 运行 fiber 的活配置优先：设置页提交写进 fiber，行原始值是组装层快照
-  const entryWithFiber = {
-    options: { id: 'compaction-policy', name: 'dsh-compaction-policy', config: { enabled: true, triggerRatio: 0.75, headroomTokens: 0 } },
-    fiber: { config: { enabled: true, triggerRatio: 0.4, headroomTokens: 0 } },
-  }
-  const h2 = mockHarness({ tier: 'off', tokens: 0, contextWindow: W })
-  h2.ctx.loader = { store: { row1: entryWithFiber }, entries: function * () { yield entryWithFiber } }
-  preStep(h2, 1)
-  const s2 = await callRoute(h2, '/refuse-compaction/state.json', { query: `sessionId=${h2.sid}&turn=1` })
-  assert.equal(s2.json.compactionPoint, Math.floor(W * 0.4), 'fiber.config 优先（设置提交后的活值）')
-
-  // effectiveConfig 的 volatile cell 优先于两者（插件真实使用的活引用）
-  const entryWithCells = {
-    options: { id: 'compaction-policy', name: 'dsh-compaction-policy', config: { enabled: true, triggerRatio: 0.75, headroomTokens: 0 } },
-    fiber: {
-      config: { enabled: true, triggerRatio: 0.4, headroomTokens: 0 },
-      effectiveConfig: { enabled: { get: () => true }, triggerRatio: { get: () => 0.5 }, headroomTokens: { get: () => 0 } },
+  assert.equal(s.json.compactionPoint, Math.floor(W * 0.75), '活引擎配置直接决定压缩点')
+  // 精确 provider/model 覆盖优先于引擎默认
+  const h2 = mockHarness({
+    tier: 'off', tokens: 0, contextWindow: W,
+    engineConfig: {
+      thresholdRatio: 0.9, headroomTokens: 32768,
+      modelPolicies: [{ provider: 'test-provider', model: 'test-model', thresholdRatio: 0.5, headroomTokens: 1000 }],
     },
-  }
-  const h3 = mockHarness({ tier: 'off', tokens: 0, contextWindow: W })
-  h3.ctx.loader = { store: { row1: entryWithCells }, entries: function * () { yield entryWithCells } }
-  preStep(h3, 1)
+  })
+  await preStep(h2, 1)
+  const s2 = await callRoute(h2, '/refuse-compaction/state.json', { query: `sessionId=${h2.sid}&turn=1` })
+  assert.equal(s2.json.compactionPoint, Math.floor(Math.min(W * 0.5, W - 1000)), 'modelPolicies 覆盖生效')
+  // 其它路由不命中精确覆盖 → 用引擎默认
+  const h3 = mockHarness({
+    tier: 'off', tokens: 0, contextWindow: W,
+    engineConfig: {
+      thresholdRatio: 0.7, headroomTokens: 2000,
+      modelPolicies: [{ provider: 'other', model: 'test-model', thresholdRatio: 0.2, headroomTokens: 0 }],
+    },
+  })
+  await preStep(h3, 1)
   const s3 = await callRoute(h3, '/refuse-compaction/state.json', { query: `sessionId=${h3.sid}&turn=1` })
-  assert.equal(s3.json.compactionPoint, Math.floor(W * 0.5), 'effectiveConfig cell 现读（最活一层）')
-
-  // 平铺 store（无 entries() 的旧形态）仍工作
-  const h4 = mockHarness({ tier: 'off', tokens: 0, contextWindow: W, policyRow: { enabled: true, triggerRatio: 0.3, headroomTokens: 0 } })
-  preStep(h4, 1)
-  const s4 = await callRoute(h4, '/refuse-compaction/state.json', { query: `sessionId=${h4.sid}&turn=1` })
-  assert.equal(s4.json.compactionPoint, Math.floor(W * 0.3), '平铺扫描回退路径不回归')
-
-  // policy-scan 诊断事件：挂载时扫描一次（行缺失时 matched=null 也可见）
-  const scan = traceEvents(h4.traceStart).find(e => e.ev === 'policy-scan' && e.when === 'mount')
-  assert.ok(scan, 'mount 时有 policy-scan 追踪')
-  assert.equal(scan.entryCount, 1)
-  assert.ok(scan.names.includes('dsh-compaction-policy'))
+  assert.equal(s3.json.compactionPoint, Math.floor(Math.min(W * 0.7, W - 2000)), '不命中的 modelPolicies 不生效')
 })
 
-test('F2 回退：未装/禁用/路由不命中/预算非正 → 内置默认 0.8×window', async () => {
+test('解耦：不注入 loader、存在 dsh-compaction-policy 行也不影响压缩点', async () => {
   const W = 262144
-  const fallback = Math.floor(W * 0.8)
-  // 未装（无 loader）
-  const h1 = mockHarness({ tier: 'off', tokens: 0, contextWindow: W })
-  preStep(h1, 1)
-  assert.equal((await callRoute(h1, '/refuse-compaction/state.json', { query: `sessionId=${h1.sid}&turn=1` })).json.compactionPoint, fallback)
-  // loader 存在但无该行
-  const h2 = mockHarness({ tier: 'off', tokens: 0, contextWindow: W, policyRow: undefined })
-  h2.ctx.loader = { store: { other: { options: { id: 'x', name: 'dsh-other', config: {} } } } }
-  preStep(h2, 1)
-  assert.equal((await callRoute(h2, '/refuse-compaction/state.json', { query: `sessionId=${h2.sid}&turn=1` })).json.compactionPoint, fallback)
-  // 禁用
-  const h3 = mockHarness({ tier: 'off', tokens: 0, contextWindow: W, policyRow: { enabled: false, triggerRatio: 0.75, headroomTokens: 0 } })
-  preStep(h3, 1)
-  assert.equal((await callRoute(h3, '/refuse-compaction/state.json', { query: `sessionId=${h3.sid}&turn=1` })).json.compactionPoint, fallback)
-  // 路由不命中
-  const h4 = mockHarness({ tier: 'off', tokens: 0, contextWindow: W, policyRow: { enabled: true, routes: 'other-provider', triggerRatio: 0.75, headroomTokens: 0 } })
-  preStep(h4, 1)
-  assert.equal((await callRoute(h4, '/refuse-compaction/state.json', { query: `sessionId=${h4.sid}&turn=1` })).json.compactionPoint, fallback)
-  // routes 清空（'' = 哪儿都不干预）→ 回退
-  const h5 = mockHarness({ tier: 'off', tokens: 0, contextWindow: W, policyRow: { enabled: true, routes: '', triggerRatio: 0.75, headroomTokens: 0 } })
-  preStep(h5, 1)
-  assert.equal((await callRoute(h5, '/refuse-compaction/state.json', { query: `sessionId=${h5.sid}&turn=1` })).json.compactionPoint, fallback)
-  // 预算非正（headroom 吃满窗口）→ 回退
-  const h6 = mockHarness({ tier: 'off', tokens: 0, contextWindow: W, policyRow: { enabled: true, triggerRatio: 0.75, headroomTokens: W } })
-  preStep(h6, 1)
-  assert.equal((await callRoute(h6, '/refuse-compaction/state.json', { query: `sessionId=${h6.sid}&turn=1` })).json.compactionPoint, fallback)
-  // headroom 字面 0 合法（预算 = W − 0 − 0）
-  const h7 = mockHarness({ tier: 'off', tokens: 0, contextWindow: W, policyRow: { enabled: true, triggerRatio: 0.75, headroomTokens: 0 } })
-  preStep(h7, 1)
-  assert.equal((await callRoute(h7, '/refuse-compaction/state.json', { query: `sessionId=${h7.sid}&turn=1` })).json.compactionPoint, Math.floor(W * 0.75))
+  assert.deepEqual([...inject].sort(), ['agentPresets', 'llm', 'tokenMeter'], '不再硬依赖 loader')
+  const h = mockHarness({ tier: 'off', tokens: 0, contextWindow: W, engineConfig: { thresholdRatio: 0.9, headroomTokens: 32768 } })
+  // 即使宿主里存在一条语义不同的 compaction-policy 行，插件也不应读取它
+  h.ctx.loader = {
+    store: { row1: { options: { id: 'compaction-policy', name: 'dsh-compaction-policy', config: { enabled: true, triggerRatio: 0.2, headroomTokens: 0 } } } },
+    entries: function * () { yield this.store.row1 },
+  }
+  await preStep(h, 1)
+  const s = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=1` })
+  assert.equal(s.json.compactionPoint, Math.floor(Math.min(W * 0.9, W - 32768)), '只认引擎配置')
+  // 引擎配置读不到 → 回退当前 DSH 默认 0.9 / 32768
+  const h2 = mockHarness({ tier: 'off', tokens: 0, contextWindow: W, engine: makeEngine({ config: null }) })
+  await preStep(h2, 1)
+  const s2 = await callRoute(h2, '/refuse-compaction/state.json', { query: `sessionId=${h2.sid}&turn=1` })
+  assert.equal(s2.json.compactionPoint, Math.floor(Math.min(W * 0.9, W - 32768)), 'config 缺失按新默认回退')
+  const scan = traceEvents(h2.traceStart).find(e => e.ev === 'engine-policy' && e.when === 'mount')
+  assert.ok(scan, 'mount 时有 engine-policy 追踪')
+  assert.equal(scan.legacyThreshold, false)
+})
+
+test('旧宿主兼容：<=0.4.0-alpha.1（timer 键）用旧公式与旧默认（扣 reserved）', async () => {
+  const W = 262144
+  const h = mockHarness({
+    tier: 'off', tokens: 0, contextWindow: W, legacyHost: true, maxTokens: 100000,
+    engineConfig: { thresholdRatio: 0.8, headroomTokens: 65536 },
+  })
+  await preStep(h, 1)
+  const s = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=1` })
+  assert.equal(s.json.compactionPoint, Math.floor(Math.min(W * 0.8, W - 100000 - 65536)), '旧公式扣请求输出预留')
+  // 旧宿主读不到引擎 config → 旧默认 0.8 / 65536
+  const h2 = mockHarness({ tier: 'off', tokens: 0, contextWindow: W, legacyHost: true, maxTokens: 100000, engine: makeEngine({ config: null }) })
+  await preStep(h2, 1)
+  const s2 = await callRoute(h2, '/refuse-compaction/state.json', { query: `sessionId=${h2.sid}&turn=1` })
+  assert.equal(s2.json.compactionPoint, Math.floor(Math.min(W * 0.8, W - 100000 - 65536)), '旧宿主回退旧默认')
+  const scan = traceEvents(h2.traceStart).find(e => e.ev === 'engine-policy' && e.when === 'mount')
+  assert.equal(scan?.legacyThreshold, true)
+})
+
+test('压缩点回退：预算非正时退回窗口比例（不抛错）', async () => {
+  const W = 262144
+  const h = mockHarness({ tier: 'off', tokens: 0, contextWindow: W, engineConfig: { thresholdRatio: 0.75, headroomTokens: W } })
+  await preStep(h, 1)
+  const s = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=1` })
+  assert.equal(s.json.compactionPoint, Math.floor(W * 0.75))
 })
 
 test('F1 数据链：decide 路径占用率与 state.json 快照同源（pressureSnapshot）', async () => {
@@ -1007,7 +1019,7 @@ test('F1 数据链：decide 路径占用率与 state.json 快照同源（pressur
   assert.equal(switched.occupancy, 0.92)
   const s = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=1` })
   assert.equal(s.json.occupancy, 0.92, 'state.json 与 decide 同口径')
-  assert.equal(s.json.compactionPoint, 80000)
+  assert.equal(s.json.compactionPoint, 67232)
 })
 
 /* -------------------------------------------------------------------------- */
@@ -1473,8 +1485,8 @@ async function fireRequest(h, proposed = { provider: 'test-provider', model: 'te
   return listener({ agent: h.agent, turn: 1, step: 1, signal: new AbortController().signal }, async () => proposed)
 }
 
-/** 压缩点压到 20,000（triggerRatio 0.2）：便于在 100k 窗口里造出「越过压缩点」。 */
-const GUARD_POLICY = { enabled: true, triggerRatio: 0.2, headroomTokens: 0 }
+/** 压缩点压到 20,000（引擎 thresholdRatio 0.2、headroom 0）：便于在 100k 窗口里造出「越过压缩点」。 */
+const GUARD_ENGINE_CONFIG = { thresholdRatio: 0.2, headroomTokens: 0 }
 
 test('输出守门：未越过压缩点 → 原样返回（正常回合绝不碰 maxTokens）', async () => {
   const h = mockHarness({
@@ -1482,7 +1494,7 @@ test('输出守门：未越过压缩点 → 原样返回（正常回合绝不碰
     contextWindow: 100000,
     tokens: 5000,
     maxTokens: 32768,
-    policyRow: GUARD_POLICY,
+    engineConfig: GUARD_ENGINE_CONFIG,
   })
   const out = await fireRequest(h)
   assert.equal(out.maxTokens, 32768)
@@ -1495,7 +1507,7 @@ test('输出守门：越过压缩点且预算不足 → 压到「窗口 − 已�
     contextWindow: 100000,
     tokens: 70000,
     maxTokens: 32768,
-    policyRow: GUARD_POLICY,
+    engineConfig: GUARD_ENGINE_CONFIG,
   })
   const out = await fireRequest(h)
   assert.equal(out.maxTokens, 100000 - 70000 - 4096)
@@ -1514,7 +1526,7 @@ test('输出守门：预算已够（剩余空间大于配置上限）→ 不压'
     contextWindow: 100000,
     tokens: 25000,
     maxTokens: 32768,
-    policyRow: GUARD_POLICY,
+    engineConfig: GUARD_ENGINE_CONFIG,
   })
   const out = await fireRequest(h)
   assert.equal(out.maxTokens, 32768, '25,000 已过压缩点，但 100k−25k−4096 > 32768')
@@ -1526,7 +1538,7 @@ test('输出守门：压到 1024 以下就没有意义 → 跳过，交给溢出
     contextWindow: 100000,
     tokens: 99000,
     maxTokens: 32768,
-    policyRow: GUARD_POLICY,
+    engineConfig: GUARD_ENGINE_CONFIG,
   })
   const out = await fireRequest(h)
   assert.equal(out.maxTokens, 32768, '不压，保持原值')
@@ -1540,7 +1552,7 @@ test('输出守门：profile 未显式写 outputGuard → 默认开启（0.4.10 
     contextWindow: 100000,
     tokens: 70000,
     maxTokens: 32768,
-    policyRow: GUARD_POLICY,
+    engineConfig: GUARD_ENGINE_CONFIG,
   })
   delete h.config.outputGuard // 模拟 profile 里没写：旧代码 === 'auto' 为 false → 守门静默失效
   const out = await fireRequest(h)
@@ -1554,7 +1566,7 @@ test('输出守门：off 档完全不动作', async () => {
     contextWindow: 100000,
     tokens: 70000,
     maxTokens: 32768,
-    policyRow: GUARD_POLICY,
+    engineConfig: GUARD_ENGINE_CONFIG,
     outputGuard: 'off',
   })
   const out = await fireRequest(h)
@@ -1567,7 +1579,7 @@ test('输出守门：maxTokens 缺失 → 不动（不凭空造一个上限）',
     tier: 'forbid',
     contextWindow: 100000,
     tokens: 70000,
-    policyRow: GUARD_POLICY,
+    engineConfig: GUARD_ENGINE_CONFIG,
   })
   const out = await fireRequest(h, { provider: 'test-provider', model: 'test-model' })
   assert.equal(out.maxTokens, undefined)
@@ -1579,7 +1591,7 @@ test('输出守门：state.json 现算 armed / effective（仪表提醒的数据
     contextWindow: 100000,
     tokens: 70000,
     maxTokens: 32768,
-    policyRow: GUARD_POLICY,
+    engineConfig: GUARD_ENGINE_CONFIG,
   })
   const res = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}` })
   assert.equal(res.code, 200)
@@ -1598,7 +1610,7 @@ test('输出守门：未越线时 state.json 的 armed=false（仪表不提醒�
     contextWindow: 100000,
     tokens: 5000,
     maxTokens: 32768,
-    policyRow: GUARD_POLICY,
+    engineConfig: GUARD_ENGINE_CONFIG,
   })
   const res = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}` })
   assert.equal(res.json.outputGuard.armed, false)
@@ -1611,7 +1623,7 @@ test('输出守门：档位「关闭」时整条停用（即使开关打开、�
     contextWindow: 100000,
     tokens: 70000,
     maxTokens: 32768,
-    policyRow: GUARD_POLICY,
+    engineConfig: GUARD_ENGINE_CONFIG,
   })
   const out = await fireRequest(h)
   assert.equal(out.maxTokens, 32768, '关闭档 = 完全放手，不碰输出预算')
@@ -1628,7 +1640,7 @@ test('输出守门：临时档同样生效（不是只有禁止档）', async ()
     contextWindow: 100000,
     tokens: 70000,
     maxTokens: 32768,
-    policyRow: GUARD_POLICY,
+    engineConfig: GUARD_ENGINE_CONFIG,
   })
   const out = await fireRequest(h)
   assert.equal(out.maxTokens, 25904)
@@ -1905,12 +1917,12 @@ test('上下文感知：开启且路由命中、占用越过仪表阈值 → 注
   const note = contextNoteOf(h)
   assert.ok(note.includes('当前上下文余量还有 35000 token'), note)
   assert.ok(note.includes('65000 / 最大上下文 100000'), note)
-  assert.ok(note.includes('距压缩点 15000 token'), note)
+  assert.ok(note.includes('距压缩点 2232 token'), note)
   assert.ok(note.includes('context_headroom'), note)
   assert.equal(h.toolRegistrations.length, 1, '命中路由 → 注册查询工具')
   assert.equal(h.toolRegistrations[0].def.name, 'context_headroom')
 
-  const h2 = mockHarness({ tokens: 63000, contextAware: true }) // 63000 < 80000 × (1−0.2) = 64000
+  const h2 = mockHarness({ tokens: 50000, contextAware: true }) // 50000 < 67232 × (1−0.2) ≈ 53786
   await flushProbe()
   await preStep(h2, 5)
   assert.equal(contextNoteOf(h2), '', '未达阈值 → 不注入（与仪表同一阈值）')
@@ -1962,8 +1974,8 @@ test('上下文感知：工具在执行时现测余量（每次调用重算，�
   assert.equal(v1.remainingTokens, 70000)
   assert.equal(v1.usedTokens, 30000)
   assert.equal(v1.contextWindow, 100000)
-  assert.equal(v1.compactionPoint, 80000)
-  assert.equal(v1.tokensToCompactionPoint, 50000)
+  assert.equal(v1.compactionPoint, 67232)
+  assert.equal(v1.tokensToCompactionPoint, 37232)
   assert.equal(v1.route, 'test-provider/test-model')
   assert.equal(v1.percentUsed, 30)
 
@@ -1999,7 +2011,7 @@ test('上下文感知：自定义模板占位符 + 关闭工具时 toolHint 为�
   })
   await flushProbe()
   await preStep(h, 5)
-  assert.equal(contextNoteOf(h), '余量 35000/100000，占用 65%，压缩点 80000，距 15000。')
+  assert.equal(contextNoteOf(h), '余量 35000/100000，占用 65%，压缩点 67232，距 2232。')
   assert.equal(h.toolRegistrations.length, 0, '工具关闭 → 不注册')
 })
 
@@ -3306,7 +3318,7 @@ test('回归：manual 档压力拦截后溢出恢复被放行 → 旧 ask 询问
   assert.equal(after.json.eventTurn, undefined)
   assert.equal(after.json.occupancy, 0.4, '实时压力快照反映压缩后的真实占用率')
   assert.equal(after.json.occupancyTokens, 40000)
-  assert.equal(after.json.compactionPoint, 80000)
+  assert.equal(after.json.compactionPoint, 67232)
   // 连快照也拿不到时（如 header 缺失）：不得回显上一轮的 100%，而是未知(null)
   const savedHeader = h.session.requestHeader
   h.session.requestHeader = () => undefined
@@ -3691,8 +3703,8 @@ test('接管摘要路由：engine.config.summarizationProvider/Model 优先（�
   assert.deepEqual(h.engine.regionCalls, [{ start: 2, end: 3 }])
 })
 
-test('接管预算口径：policy 行收紧预算 → 退到轮内步边界（保留更少）', async () => {
-  // policy 行 triggerRatio 0.5 → 预算 = min(0.5W, W−reserved−headroom) = 50000。
+test('接管预算口径：引擎配置收紧预算 → 退到轮内步边界（保留更少）', async () => {
+  // 引擎 thresholdRatio 0.5、headroom 1000 → 预算 = min(0.5W, W−1000) = 50000。
   // c=3（保留整轮 2，区间 45000）：预估 11506 + 45000 + 1024 = 57530 > 50000 不可行；
   // c=4（只保留轮 2 的尾部 seq5，区间 65000）：预估 16506 + 25000 + 1024 = 42530 ≤ 50000 可行 → 压 [seq2,seq4]。
   const h = mockHarness({
@@ -3702,7 +3714,7 @@ test('接管预算口径：policy 行收紧预算 → 退到轮内步边界（�
     tokens: 95100,
     tokensByNode: [100, 20000, 25000, 20000, 25000],
     surfaceEvents: takeoverSurface(),
-    policyRow: { enabled: true, routes: '*', triggerRatio: 0.5, headroomTokens: 1000 },
+    engineConfig: { thresholdRatio: 0.5, headroomTokens: 1000 },
     llmStream: makeTakeoverStream([]),
   })
   await preStep(h, 1)
@@ -3953,7 +3965,8 @@ test('溢出预防（0.4.8）：下一请求已超窗时 pressure 路径提前�
   await preStep(h, 1)
   const result = await attemptPressure(h)
   assert.ok(result, '提前接管成功并返回非空结果')
-  assert.deepEqual(h.engine.regionCalls, [{ start: 2, end: 3 }], '走接管压缩旧段')
+  // 新引擎默认预算 67232（0.9 / 32768）比旧 80000 紧：优先保留整轮的候选不可行，退到轮内步边界
+  assert.deepEqual(h.engine.regionCalls, [{ start: 2, end: 4 }], '走接管压缩旧段')
   assert.equal(h.engine.ifNeededCalls.length, 0, '没有委托原生')
   assert.equal(h.engine.summarizeCalls.length, 0, '走本地摘要旁路')
   assert.equal(streamCalls.length, 1)
@@ -3993,6 +4006,93 @@ test('溢出预防（0.4.10）：距窗口不足 4096 时提前接管（maxToken
   assert.ok(ev)
   assert.equal(ev.why, 'pre-overflow')
   assert.equal(traceEvents(h.traceStart).some(e => e.ev === 'compaction-blocked'), false)
+})
+
+/* -------------------------------------------------------------------------- */
+/* 15.5 DSH 0.4：max-tokens 截断恢复 vs 真实溢出（不触发溢出接管）                */
+/* -------------------------------------------------------------------------- */
+
+test('截断恢复（DSH 0.4）：被裁低输出上限的 max-tokens 截断不触发溢出接管，按档位治理', async () => {
+  // 截断不走压力门：即使 tokens 没到压缩点（50000 < 67232），manual 档也应拦截并询问
+  const takeoverSetup = {
+    overflowTakeover: true, contextWindow: 100000, tokens: 50000,
+    tokensByNode: [100, 20000, 25000, 20000, 25000], surfaceEvents: takeoverSurface(),
+    llmStream: makeTakeoverStream([]),
+  }
+  const manual = mockHarness({ tier: 'manual', ...takeoverSetup })
+  await preStep(manual, 1)
+  emitAssistantFinish(manual, { kind: 'max-tokens', maxTokens: 1234 })
+  assert.equal(await attemptOverflow(manual), null, 'manual 档：截断触发的恢复压缩被拦截询问')
+  assert.equal(manual.engine.ifNeededCalls.length, 0, '未委托原生压缩')
+  assert.equal(manual.engine.regionCalls.length, 0, '未走溢出接管')
+  assert.ok(traceEvents(manual.traceStart).some(e => e.ev === 'truncation-recovery'))
+  const blocked = traceEvents(manual.traceStart).find(e => e.ev === 'compaction-blocked')
+  assert.equal(blocked?.trigger, 'truncation')
+  assert.equal(blocked?.why, 'manual-ask')
+  assert.equal(traceEvents(manual.traceStart).some(e => e.ev === 'overflow-takeover'), false)
+
+  // 本回合已批准 → 截断恢复放行到原生（仍不走接管）
+  const allowed = await callRoute(manual, '/refuse-compaction/allow', { method: 'POST', query: `sessionId=${manual.sid}&turn=1` })
+  assert.equal(allowed.json.ok, true)
+  emitAssistantFinish(manual, { kind: 'max-tokens', maxTokens: 1234 })
+  assert.equal(await attemptOverflow(manual), null, '放行后委托原生（mock 引擎默认结果为 null）')
+  assert.equal(manual.engine.ifNeededCalls.length, 1, '放行后原生被调用')
+  assert.equal(manual.engine.regionCalls.length, 0, '放行也不走溢出接管')
+
+  // forbid 档即使开了 spareOverflow：截断不是 provider 已确认的溢出 → 仍拦截
+  const forbid = mockHarness({ tier: 'forbid', spareOverflow: true, ...takeoverSetup })
+  await preStep(forbid, 1)
+  emitAssistantFinish(forbid, { kind: 'max-tokens', maxTokens: 1234 })
+  assert.equal(await attemptOverflow(forbid), null, 'forbid + spareOverflow 仍拦截断恢复')
+  assert.equal(forbid.engine.ifNeededCalls.length, 0)
+  assert.equal(forbid.engine.regionCalls.length, 0)
+
+  // off 档：无任何效果 → 截断恢复委托原生，但绝不进入溢出接管
+  const off = mockHarness({ tier: 'off', ...takeoverSetup })
+  await preStep(off, 1)
+  emitAssistantFinish(off, { kind: 'max-tokens', maxTokens: 1234 })
+  assert.equal(await attemptOverflow(off), null, 'off 档委托原生（mock 引擎默认结果为 null）')
+  assert.equal(off.engine.ifNeededCalls.length, 1, 'off 档原生被调用')
+  assert.equal(off.engine.regionCalls.length, 0, 'off 档也不触发溢出接管')
+  assert.equal(traceEvents(off.traceStart).some(e => e.ev === 'overflow-takeover'), false)
+
+  // temporary 档：截断恢复被拦截（临时窗武装）
+  const temporary = mockHarness({ tier: 'temporary', ...takeoverSetup })
+  await preStep(temporary, 1)
+  emitAssistantFinish(temporary, { kind: 'max-tokens', maxTokens: 1234 })
+  assert.equal(await attemptOverflow(temporary), null)
+  assert.equal(temporary.engine.ifNeededCalls.length, 0)
+})
+
+test('截断识别：只认带 maxTokens 的 max-tokens；真实溢出与新一轮 start 后仍走溢出接管', async () => {
+  const setup = {
+    tier: 'off', overflowTakeover: true, contextWindow: 100000, tokens: 95100,
+    tokensByNode: [100, 20000, 25000, 20000, 25000], surfaceEvents: takeoverSurface(),
+    llmStream: makeTakeoverStream([]),
+  }
+  // 没有 maxTokens 的 max-tokens 不是 DSH 的「被裁低上限截断」→ 仍按溢出处理
+  const plain = mockHarness(setup)
+  await preStep(plain, 1)
+  emitAssistantFinish(plain, { kind: 'max-tokens' })
+  await attemptOverflow(plain)
+  assert.equal(plain.engine.regionCalls.length, 1, '无 maxTokens 的 max-tokens 仍走溢出接管')
+  assert.ok(traceEvents(plain.traceStart).some(e => e.ev === 'overflow-takeover'))
+
+  // 真实 provider 溢出错误 → 溢出接管照旧
+  const real = mockHarness(setup)
+  await preStep(real, 1)
+  emitAssistantFinish(real, { kind: 'error', failure: { code: 'CONTEXT_WINDOW_EXCEEDED' } })
+  await attemptOverflow(real)
+  assert.equal(real.engine.regionCalls.length, 1)
+  assert.equal(traceEvents(real.traceStart).some(e => e.ev === 'truncation-recovery'), false)
+
+  // 上一次截断还没被消费，新一轮 start 帧到达 → 清掉旧 finish，不再误判为截断
+  const restarted = mockHarness(setup)
+  await preStep(restarted, 1)
+  emitAssistantFinish(restarted, { kind: 'max-tokens', maxTokens: 1234 })
+  emitAssistantStart(restarted)
+  await attemptOverflow(restarted)
+  assert.equal(restarted.engine.regionCalls.length, 1, 'start 已清掉旧 finish → 按真实溢出处理')
 })
 
 /* -------------------------------------------------------------------------- */

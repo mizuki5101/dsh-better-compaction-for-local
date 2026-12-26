@@ -4,6 +4,20 @@
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-27
+
+### 变更
+
+- 兼容 DSH 0.4.0-rc.1：压缩点（仪表 / 输出守门 / 上下文感知 / 溢出接管预算）改为直接读取当前压缩引擎的生效配置（`thresholdRatio` / `headroomTokens` / 精确 `modelPolicies`），按宿主当前公式计算（0.4.0-alpha.2+ 默认 0.9 / 32768、不扣请求输出上限；旧宿主沿用 0.8 / 65536 与旧公式）。不再注入 `loader`，也不再读取 `dsh-compaction-policy` 的配置；禁用或卸载该插件不再改变本插件的压缩点与提示。`dsh.verifiedWith` 更新为 `0.4.0-rc.1`。
+- DSH 0.4 的 `max-tokens` 截断恢复（输出被宿主裁低后触发的恢复压缩）改按普通自动压缩、由当前档位治理：`off` 放行原生，`temporary` / `manual` / `forbid` 照常拦截或询问；不再当作溢出恢复，不触发 `overflowTakeover`、`spareOverflow` 或提前接管。（`manual` 询问后若本回合批准则放行原生；DSH 仍会按自己的重试策略重发一次。）
+- 压缩点自诊断 trace 由 `policy-scan` 改为 `engine-policy`（记录阈值公式新旧口径、引擎配置是否可读与生效阈值），并新增 `truncation-recovery` trace；`overflowTakeover` / `spareOverflow` 的说明明确只针对 provider 已确认的真实溢出。
+- 测试 235 项全绿（194 host + 41 client）；新增阈值解耦（无 loader、无 compaction-policy 行、旧宿主兼容、modelPolicies 覆盖）与截断/真实溢出分流回归。
+
+### 修复
+
+- 修复禁用 `dsh-compaction-policy` 后，压缩点在 DSH 0.4.0-rc.1 仍按旧默认 0.8 计算而导致手动档提前询问、输出守门提前触发的问题；也修正了启用该插件时把压缩点错误等同于其策略阈值（真实触发点是引擎阈值与策略阈值的较大者）的偏差。
+- 修复 DSH 0.4 在输出被裁低后 `max-tokens` 截断时误触发溢出接管的问题；同时截断恢复不再绕过 `manual` / `temporary` / `forbid` 档位（此前以 `context-overflow` 进入，非 forbid 档会被直接放行原生压缩）。
+
 ## [0.4.20] - 2026-12-19
 
 ### 变更

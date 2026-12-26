@@ -9,9 +9,9 @@ v0.4.0 起还带**压缩意图注入**（实验功能，默认关闭）：开启
 
 ## 最近更新
 
+- **0.5.0**：适配 DSH 0.4.0-rc.1：压缩点改为直接读取当前压缩引擎的生效配置（`thresholdRatio` / `headroomTokens` / `modelPolicies`），不再读取或依赖 `dsh-compaction-policy`；DSH 0.4 的 `max-tokens` 截断恢复按普通档位治理，不再误触发溢出接管。
 - **0.4.20**：整理发布文案与文档——插件介绍改为中英双语一句话，完整版本历史迁入更新日志；这是 0.4.16 之后首次公开发布，包含子代理意图压缩工具、相关时序修复与设置开关。
 - **0.4.19**：设置页新增「压缩意图注入：子代理压缩工具」开关（默认开启）。关闭后父代理的 `compact_subagent` 随之撤销，尚未执行的已排队意图也不再执行。
-- **0.4.18**：子代理结束回合后，父代理能收到真实的上下文占用读数；`compact_subagent` 会如实说明压缩是立即执行、已排队，还是等子代理下次被唤醒时执行。
 
 [查看完整更新日志](https://github.com/mizuki5101/dsh-better-compaction-for-local/blob/main/CHANGELOG.md)
 
@@ -20,10 +20,11 @@ v0.4.0 起还带**压缩意图注入**（实验功能，默认关闭）：开启
 ![占用仪表](screenshots/gauge.png)
 
 ```
-dsh 自动压缩的三个触发点（0.2.2-rc.3 dsh-compaction-basic 源码逐行核实）
-  ① agent/pre-step     → compactIfNeeded(agent, 'pressure')
+dsh 自动压缩的触发点（DSH 0.4.0-rc.1 源码核实）
+  ① agent/pre-step        → compactIfNeeded(agent, 'pressure')
   ② agent/request 模型切换 → compactPressure(agent, header, signal, true) 直调
-  ③ agent/request-error 溢出恢复 → compactIfNeeded(agent, 'context-overflow')
+  ③ agent/request-finish  provider 确认的溢出恢复 → compactIfNeeded(agent, 'context-overflow')
+  ④ agent/request-finish  输出被裁低后 max-tokens 截断的恢复压缩 → compactIfNeeded(agent, 'context-overflow')
                     │
                     ▼
 活引擎解析：桌面组合没有全局 ctx.compaction（DSH 0.2 把压缩后端挂在每个
@@ -35,7 +36,8 @@ agentPresets.serviceFor(agent, 'compaction') 按需取 preset 作用域引擎，
                     │
                     ▼
 decide()（绝不抛错，异常一律放行）：
-  溢出特判（D2）→ 联动分支（仅 pressure）→ 压力门（占用未知/低于压缩点放行）→ 档位状态机
+  ③ 溢出特判（D2，仅真实溢出）→ 联动分支（仅 pressure）→ 压力门（占用未知/低于压缩点放行）→ 档位状态机
+  ④ 截断识别（最近 finish = max-tokens 且带 maxTokens）→ 不走溢出/提前接管，直接按档位状态机治理
                     │
               拦截 = 返回 null
   调用方视作"无需压缩"正常继续，零状态残留；追踪文件 + 提示条留痕
@@ -54,9 +56,10 @@ decide()（绝不抛错，异常一律放行）：
 选的段落间隙压缩，而不是让引擎在工具结果刚落地时动手。
 
 与 [dsh-compaction-policy](https://github.com/zyd232/dsh-compaction-policy) 的
-动机同源（都不满足引擎默认的压缩时机），但做法更激进：它通过调整阈值/预算**挪动
-压缩点的位置**，让压缩晚一点发生；本插件直接把"要不要压缩"变成显式决策——压缩
-点位置交给它管，时机交给你管，两者叠用正合适。
+动机同源（都不满足引擎默认的压缩时机），但做法更激进：它只抑制低于自身阈值的原生
+压缩检查；本插件直接把"要不要压缩"变成显式决策。v0.5.0 起本插件不再读取
+compaction-policy 的配置（压缩点一律取当前压缩引擎的生效配置），两者可以各自安装/
+停用；同时安装时各自生效。
 
 拦下压缩不能把事情做死，所以安全闸一个不少：溢出恢复（provider 已确认真实超限）
 除"禁止"档外全部放行；联动保持期间占用 ≥95% 触发安全阀放行；临时档占用 ≥90%
@@ -73,10 +76,11 @@ decide()（绝不抛错，异常一律放行）：
 | **关闭**（默认） | 无任何效果 |
 | **临时拒绝** | 拦接下来 **3 个回合**内自动触发的压缩；上下文占用率 **≥90%** 时该会话自动切为手动拒绝。窗口按会话武装（首个 pre-step 或首次决策时起算，含当回合）；**过期后该会话自动切回"手动拒绝"**（会话级覆盖；设置页档位值不变——v0.2.5 起语义）。会话级临时窗每个会话只消费一次 |
 | **手动拒绝** | 每回合首次自动压缩尝试 → 拦截 + 对话流提示条询问（四键）：**[立即压缩]**（默认关 = 直接手动压缩，与 `/compact` 同语义；开启「压缩意图注入」后进入引导态：接管输入框收集保留意图，按发送键才真正调 `compactNow`，见「压缩意图注入」；忙碌/失败回落"批准下一检查点"，见下方批准语义）/**[拒绝压缩]**（本回合不放行，翻灰态）/**[三回合内不再询问]**（写会话级临时窗）/**[不再询问]**（写会话级禁止）。同回合重试静默拦并计数（条上显示"本回合已拦 N 次"），回合切换自动重新询问 |
-| **禁止** | 驳回所有自动压缩（含溢出恢复），只放行手动压缩——后果是当轮可能报"上下文超限"错误、需手动 /compact，这是该档的诚实语义。`spareOverflow` 开启后放行溢出恢复兜底 |
+| **禁止** | 驳回所有自动压缩（含溢出恢复），只放行手动压缩——后果是当轮可能报"上下文超限"错误、需手动 /compact，这是该档的诚实语义。`spareOverflow` 开启后放行真实溢出恢复兜底 |
 
 ![手动档询问条](screenshots/ask-bar.png)
 
+- **DSH 0.4 截断恢复**：响应在 DSH 自动裁低后的输出上限处 `max-tokens` 截断、DSH 想在重发前压缩恢复时，本插件把它当作一次自动压缩尝试按当前档位治理（off 放行原生、temporary/manual/forbid 拦截或询问）；它**不算**溢出恢复，不触发 `overflowTakeover`、`spareOverflow`，也不受"溢出恢复只被禁止档拦截"的特例影响。
 - 改档（设置页）= 写全局默认 + **清除全部会话级运行时覆盖**（90% 自动切档、临时窗等）。
 - 会话级覆盖优先于全局档位；当前只有 90% 切档会产生会话覆盖。
 - 占用率 = `tokenMeter.measure(session[, header]).totalTokens / contextWindow`
@@ -119,11 +123,11 @@ decide()（绝不抛错，异常一律放行）：
 
 ## 输出预算守门（v0.2.16）
 
-压缩点其实等于「窗口 − 输出预留」：`min(W×0.75, W−O−headroom)` 里的 `W−O`
-永远更小（你的机器上 `W−O = 28,672`，`W×0.75 = 46,080`，后者被 min 掉）。
-所以只要压缩正常工作，prompt 永远到不了溢出边界；**只有压缩被拦住或失败时**，
-prompt 才会越过 28,672，接着下一次请求就会被 provider 报
-`CONTEXT_WINDOW_EXCEEDED`。
+DSH 0.4.0-rc.1 的压缩点就是当前路由活引擎的生效阈值：`floor(min(W × thresholdRatio, W − headroomTokens))`
+（默认 0.9 / 32768；0.4.0-alpha.1 及以前是 `floor(min(W × thresholdRatio, W − O − headroomTokens))`，
+默认 0.8 / 65536，`O` 是请求预留的输出上限）。只要压缩正常工作，历史到达压缩点就会被压；
+**只有压缩被拦住或失败时**，历史才会继续增长，最终可能由 provider 报 `CONTEXT_WINDOW_EXCEEDED`
+（或者 DSH 先把本次请求的输出上限自动裁低，回复在裁低后的上限处 `max-tokens` 截断）。
 
 守门只在那一刻接管，而且要求两个条件同时成立：
 
@@ -139,15 +143,12 @@ if budget < 1024      → 放弃（写不出东西），交给溢出恢复
 **任何非「关闭」档都会生效**（temporary / manual / forbid），不只是禁止档 ——
 只是禁止档最容易复现「越线却没被压」这个前提。
 
-**为什么门要开在压缩点之后**：`agent/request` 改 `maxTokens` 会被写进
-`request/header`（`headerEquals` 比较它），而 compaction-policy 的压缩点按最新
-header 的 `O` 计价。若在压缩点之前就压预算，压缩点会跟着后移，形成「越压越不压」
-的正反馈。限定在越线之后，正常回合完全不碰；压缩一旦成功，header 回到配置值，
-压缩点自行复原。代价是越线后压缩点最多被推后一次 `4096`，之后按 4k 一阶跟随。
+**为什么门要开在压缩点之后**：只有已经到达原生压缩阈值却仍没被压（被拒绝/压缩失败）时，
+才是真正的「该压没压」。在更早的位置压低预算会无端缩减正常回合的输出上限；旧版 DSH 的阈值
+还按 header 里的 `maxTokens` 计价，越压越会把压缩点推后。限定在越线之后动手，正常回合完全不碰。
 
-仪表会提前告知：「上下文余量已贴近输出上限，将自动压低允许的上限值 · 32,768 → 26,336」。
-仪表的出现阈值（`compactionPoint × (1 − revealAhead)`，默认 22,938）早于守门触发点
-（28,672），所以这句提醒不会晚于仪表出现。
+仪表会提前告知：「上下文余量已贴近输出上限，将自动压低允许的上限值」。
+仪表的出现阈值（`compactionPoint × (1 − revealAhead)`）早于守门触发点，所以这句提醒不会晚于仪表出现。
 
 ## 与 dsh-exa-distill 联动（"精简结果替换前不压缩"）
 
@@ -228,8 +229,8 @@ tar -xzf dsh-better-compaction-for-local-0.4.1.tgz \
 | 字段 | 默认 | 说明 |
 | --- | --- | --- |
 | `tier` | `off` | 档位：`off` / `temporary` / `manual` / `forbid`（volatile，改档即生效并清会话覆盖） |
-| `spareOverflow` | `false` | true =「禁止」档也放行溢出恢复（provider 已确认超限时的兜底压缩） |
-| `overflowTakeover` | `false` | 溢出接管（实验，默认关闭）：溢出恢复触发时保留最近几轮对话原文、只压缩它们之前的旧历史（而非全量压缩）；不可行时自动回落原生压缩。详见下文「溢出接管」小节 |
+| `spareOverflow` | `false` | true =「禁止」档也放行真实溢出恢复（provider 已确认超限时的兜底压缩）；不影响 DSH 0.4 的 `max-tokens` 截断恢复 |
+| `overflowTakeover` | `false` | 溢出接管（实验，默认关闭）：真实溢出恢复触发时保留最近几轮对话原文、只压缩它们之前的旧历史（而非全量压缩）；不可行时自动回落原生压缩。DSH 0.4 的 `max-tokens` 截断恢复不会触发接管。详见下文「溢出接管」小节 |
 | `promptBar` | `true` | 对话内提示条：拦截发生时在该回合尾部显示档位/原因/占用率；manual 档带 [本回合放行][立即压缩] 按钮 |
 | `guidedCompaction` | `false` | **压缩意图注入（实验功能，默认关闭）**：开启后向摘要请求追加内部提示块（用户取舍意图 + 自动最近 N 轮参考），并让「立即压缩」先接管输入框；关闭时由 DSH 原生压缩行为接管——不注入、不接管，点「立即压缩」直接手动压缩（与 `/compact` 同语义） |
 | `guidedKeepRounds` | `1` | 压缩意图注入开启时自动附加的「最近 N 轮参考」：**只从本次真正会被压进摘要的区间里取**最近 N 轮对话原文（默认 1 轮；0 = 不附加自动参考） |
@@ -255,17 +256,19 @@ tar -xzf dsh-better-compaction-for-local-0.4.1.tgz \
 
 **F1 占用仪表（v0.2.0）**：上下文距压缩点不足 `revealAhead` 时，对话流最后回合尾部
 出现仪表条——环形进度（复用 ContextMeter 视觉语言）+ `占用%（已用 / 窗口 tokens）+
-距压缩点 N tokens` + 档位快切按钮（写设置表单的全局档）。压缩点按 **F2 联动（v0.2.1
-重构）**自动读取 **dsh-compaction-policy 的活配置**：直接从 loader 入口树
-（`ctx.loader.store` 的 entry.options.config，设置页改动也会写回此处）按行名
-`dsh-compaction-policy` 找到该插件的行配置，归一化（与其 normalizePolicy/缺省对齐）
-后按同款公式 `floor(min(W×triggerRatio, W−O−headroomTokens))` 算生效压缩点，路由
-不命中/禁用/未装 → 回退内置 0.8。**对 compaction-policy 零改动、零桥**。仪表只在
-"活尾回合"展示并轮询，老回合尾巴静默。
+距压缩点 N tokens` + 档位快切按钮（写设置表单的全局档）。压缩点（v0.5.0 起）直接读
+**当前压缩引擎的生效配置**：`engine.config.thresholdRatio / headroomTokens`，精确命中
+`modelPolicies` 的 provider/model 时按原生覆盖语义取值。0.4.0-alpha.2+ 用新公式
+`floor(min(W×ratio, W−headroomTokens))`；旧宿主（用 `timer` / `std:timer` 服务键探测）
+沿用 `floor(min(W×ratio, W−O−headroomTokens))`。引擎配置读不到时回退当前宿主默认
+（0.9/32768；旧宿主 0.8/65536）。**不再读取或依赖 `dsh-compaction-policy`**，它装不装、
+开不开都不影响这里。仪表只在"活尾回合"展示并轮询，老回合尾巴静默。
 
 ### 溢出接管（`overflowTakeover`，实验，默认关闭）
 
 provider 明确报「上下文超限」时，DSH 原生溢出恢复会把**整段对话**压成摘要。开启 `overflowTakeover` 后由本插件接管：**最近几轮对话原样保留，只压缩它们之前的旧历史**，避免最近上下文被摘要吞掉。
+
+- **触发边界（v0.5.0）**：接管只针对 provider 已确认的真实溢出恢复；DSH 0.4 在输出被裁低后 `max-tokens` 截断发起的恢复压缩按普通档位治理，不触发接管、`spareOverflow` 或提前接管。
 
 - **算法**：接管路径**有意不剪枝**（用户明确要求的修订，覆盖方案 §3「prune 先行」）——旧历史逐字保持上一次请求的原样，只有被拆出保留的最近轮不进摘要输入，最大限度复用前缀 KV 缓存（实测同历史摘要调用 cache ≈187.4k 而非剪枝后的 39.5k；回落原生时仍由原生剪枝）；`selectOverflowCandidates` 按「保留最近 k 轮」k 递增生成切点候选（完整轮边界 → 轮内步边界 → k=0 兜底；按切点去重，绝不切开 tool-call/result 对）；`checkOverflowFeasibility` 对每个候选做三条件判定：① 摘要输入（totalTokens − 保留尾 + 指令估算）+ **最低 4096 摘要输出余量** + 1024 安全边际 ≤ 摘要窗口（0.4.9：原生 maxTokens 只作上界，不全额占用摘要窗口，但必须留够输出——真机 `summaryInput≈198.7k` 时 DSH 把 `max_completion_tokens` 夹到 1 → finish=max-tokens → 截断）；② 摘要输出预估 ≤ 原生 maxTokens 上界；③ 压缩后请求（postTokens = totalTokens − 被压区间 + 摘要预估，另加 1024 安全边际）≤ 请求预算。取第一个可行切点，`engine.compactRegion` 只压 [历史头, 切点)。
 - **溢出预防（0.4.8）**：Basalt 处理必超窗的 400 请求时会把缓存前缀从 19 万级清到只剩系统头附近（~2.7 万）；真机 22588→22590 对比：两者 reasoning_effort 都是 high、messages 0..136 相同、本地模型模板共同前缀 186,978，但 22589 的 400 之后 22590 cache 只剩 26,677。因此 pressure 路径一旦测到 `tokenMeter.totalTokens + 4096 ≥ contextWindow`（0.4.10：2048 在 7d38a5fd 的 used=197,940 处差 12 没触发，下一轮 max_completion_tokens 已被夹成 1；留 4096 与摘要最低输出余量同量级）且 `overflowTakeover` 开启、溢出恢复本就放行的档位，就直接**提前接管**（trace `why:'pre-overflow'`），不再等 400 把缓存清掉；forbid 未开 spareOverflow 仍照旧拦截；距窗口还远的 manual 仍按原档位询问/拦截。
@@ -347,18 +350,19 @@ provider 明确报「上下文超限」时，DSH 原生溢出恢复会把**整�
 
 ## 与 dsh-compaction-policy 的关系（致谢）
 
-- 仪表的压缩点计算**直读** [zyd232/dsh-compaction-policy](https://github.com/zyd232/dsh-compaction-policy)
-  的活配置（loader 入口树递归查找，归一化对齐其 normalizePolicy，公式同款），
-  对它零改动、零桥；未安装/禁用/路由不命中 → 回退内置 0.8。
+- v0.5.0 起本插件与 [zyd232/dsh-compaction-policy](https://github.com/zyd232/dsh-compaction-policy)
+  **解耦**：压缩点只读当前压缩引擎的活配置，不再读取该插件的 loader 行，也不再注入 `loader`。
+  禁用或卸载 dsh-compaction-policy 不影响本插件；同时安装时两者各自生效（policy 可在引擎阈值基础上
+  进一步延迟原生压缩，本插件按引擎真实阈值做拦截/询问）。
 - 两者定位互补：compaction-policy 管"压缩在何时发生"（阈值/预算），
   本插件管"自动压缩要不要先问过我"。
 - 感谢 zyd232 的实现与 dsh（DeepSeek Harness）的插件接缝设计。
 
 ## 兼容性
 
-- `dsh.verifiedWith: 0.3.0-rc.4`——当前开发、自动化测试与真机会话核实所用版本；v0.4.20 通过 232 项自动化测试（191 host + 41 client）。子代理意图压缩工具及真机释放时序修复已在 0.3.0-rc.4 会话中验证；更早版本在 0.3.0-rc.1 / 0.3.0-rc.2 与 0.2.3-alpha.2 上验证过相应功能。
-- 并非每个实验功能都做过真实模型的端到端实跑，具体以对应版本的变更记录为准；dsh 升级后若内部接缝变化（引擎方法改名等），插件 feature-detect **自禁用**（不抛错、不影响 dsh 运行），追踪文件出现 `mount-fail` 事件说明原因。
-- 排查入口：`~/.dsh/refuse-compaction-trace.ndjson`（`mounted` / `mount-fail` / `policy-scan` 事件）。
+- `dsh.verifiedWith: 0.4.0-rc.1`——v0.5.0 在 DSH 0.4.0-rc.1 的安装源码与自动化测试上核实，通过 235 项自动化测试（194 host + 41 client）。压缩点按宿主当前公式与活引擎配置计算；0.4.0-alpha.1 及以前使用旧公式与旧默认（由 `timer` / `std:timer` 服务键特征自动区分）。
+- 本版没有在真实模型会话上端到端实跑；具体以对应版本的变更记录为准。dsh 升级后若内部接缝变化（引擎方法改名等），插件 feature-detect **自禁用**（不抛错、不影响 dsh 运行），追踪文件出现 `mount-fail` 事件说明原因。
+- 排查入口：`~/.dsh/refuse-compaction-trace.ndjson`（`mounted` / `mount-fail` / `engine-policy` / `truncation-recovery` 事件）。
 
 ## 追踪与验证
 
@@ -368,6 +372,8 @@ provider 明确报「上下文超限」时，DSH 原生溢出恢复会把**整�
 | 事件 | 含义 |
 | --- | --- |
 | `mounted` / `mount-fail` | 挂载成功（含模型切换接缝是否存在）/ 自禁用原因 |
+| `engine-policy` | 压缩点来源自诊断（when=mount/state）：阈值公式新旧口径（legacyThreshold）、引擎配置是否可读、thresholdRatio/headroomTokens、modelPolicies 数量 |
+| `truncation-recovery` | DSH 0.4 的 `max-tokens` 截断触发了恢复压缩（已按普通档位治理，不进溢出接管） |
 | `tier-armed` / `tier-expired` | 临时窗武装（回合区间）/ 过期自动切回"手动拒绝" |
 | `tier-switch` | 临时档 ≥90% 自动切手动（含占用率） |
 | `global-tier-change` | 设置页改档（from → to，伴随清全部会话覆盖） |
@@ -423,7 +429,7 @@ provider 明确报「上下文超限」时，DSH 原生溢出恢复会把**整�
 
 ```bash
 npm install --no-save @deepseek-ai/schemastery@^3.18.2   # optional peer；lib 顶层 import 了它，测试挂载路径需要能解析（CI 同款）
-npm test                                                 # 232 条：191 host + 41 client
+npm test                                                 # 235 条：194 host + 41 client
 node scripts/render-demo.mjs                             # 生成 demo.html——双击可看全部 UI 状态与真实动画
 ```
 
