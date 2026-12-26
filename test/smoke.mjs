@@ -202,6 +202,7 @@ function mockHarness({
   const activeEngine = engine ?? makeEngine({ config: engineConfig === null ? null : engineConfig })
   const listeners = {}
   const routes = new Map()
+  const routeDisposers = []
   const promptContexts = []
   const commands = []
   const toolRegistrations = []
@@ -261,8 +262,15 @@ function mockHarness({
       if (names.length === 1 && names[0] === 'webServer') {
         scope.webServer = {
           register(def) {
+            if (routes.has(def.path)) throw new Error(`webserver: duplicate exact route "${def.path}"`)
             routes.set(def.path, def.handler)
+            return () => { routes.delete(def.path) }
           },
+        }
+        // 像 Cordis 的 serviceCtx.effect 一样保存 effect 回调返回的 disposer
+        scope.effect = (fn) => {
+          const dispose = fn()
+          if (typeof dispose === 'function') routeDisposers.push(dispose)
         }
         cb(scope)
         return
@@ -361,7 +369,7 @@ function mockHarness({
   // 自动探针：触发一次包装安装（turn=0 → 不记回合、不武装临时窗），
   // 模拟真实时序里 pre-step 先于首次压缩尝试。显式 preStep 调用保持幂等。
   listeners['agent/pre-step']({ agent, messages: [], turn: 0, step: 0, signal: new AbortController().signal, modelSelection: { provider: 'test-provider', model: 'test-model' } }, () => 'next')
-  return { ctx, engine: activeEngine, listeners, routes, session, agent, config, traceStart, sid, promptContexts, commands, toolRegistrations, appendLogEvent }
+  return { ctx, engine: activeEngine, listeners, routes, routeDisposers, session, agent, config, traceStart, sid, promptContexts, commands, toolRegistrations, appendLogEvent }
 }
 
 /* --- 事件驱动辅助（对齐真实触发点：pre-step / turn-stopping / 三调用点） --- */
@@ -451,6 +459,25 @@ test('挂载：mounted trace + 探针自动安装包装（engine-instrumented）
   assert.equal(typeof h.engine.compactNow, 'function')
 })
 
+test('webServer 路由：effect 返回 disposer，卸载时全部移除（热重载不残留/不重复注册）', () => {
+  const h = mockHarness({})
+  assert.equal(h.routes.size, 9, '9 条 /refuse-compaction/* 路由已注册')
+  assert.equal(h.routeDisposers.length, 1, 'webServer effect 必须返回合并 disposer')
+  h.routeDisposers[0]()
+  assert.equal(h.routes.size, 0, '卸载后所有路由已注销（否则新实例会 duplicate route 失败）')
+  // 真实 webServer.register 的契约：重复路径抛错；先注销则可再次注册。
+  const table = new Map()
+  const register = (def) => {
+    if (table.has(def.path)) throw new Error(`webserver: duplicate exact route "${def.path}"`)
+    table.set(def.path, def.handler)
+    return () => { table.delete(def.path) }
+  }
+  const dispose = register({ path: '/refuse-compaction/state.json', handler: () => {} })
+  assert.throws(() => register({ path: '/refuse-compaction/state.json', handler: () => {} }), /duplicate/)
+  dispose()
+  const again = register({ path: '/refuse-compaction/state.json', handler: () => {} })
+  assert.equal(typeof again, 'function')
+})
 test('自禁用：agentPresets 服务缺席 → mount-fail，apply 不抛，监听器照常', async () => {
   const h = mockHarness({ compactionMissing: true })
   const events = traceEvents(h.traceStart)

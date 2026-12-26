@@ -9,9 +9,9 @@ v0.4.0 起还带**压缩意图注入**（实验功能，默认关闭）：开启
 
 ## 最近更新
 
+- **0.5.1**：修复热重载后旧 `webServer` 路由未注销，导致新的 `state.json` 等路由注册失败、旧实例继续响应的问题；从 0.5.0 升级后重启一次 DSH 即可。
 - **0.5.0**：适配 DSH 0.4.0-rc.1：压缩点改为直接读取当前压缩引擎的生效配置（`thresholdRatio` / `headroomTokens` / `modelPolicies`），不再读取或依赖 `dsh-compaction-policy`；DSH 0.4 的 `max-tokens` 截断恢复按普通档位治理，不再误触发溢出接管。
 - **0.4.20**：整理发布文案与文档——插件介绍改为中英双语一句话，完整版本历史迁入更新日志；这是 0.4.16 之后首次公开发布，包含子代理意图压缩工具、相关时序修复与设置开关。
-- **0.4.19**：设置页新增「压缩意图注入：子代理压缩工具」开关（默认开启）。关闭后父代理的 `compact_subagent` 随之撤销，尚未执行的已排队意图也不再执行。
 
 [查看完整更新日志](https://github.com/mizuki5101/dsh-better-compaction-for-local/blob/main/CHANGELOG.md)
 
@@ -360,7 +360,7 @@ provider 明确报「上下文超限」时，DSH 原生溢出恢复会把**整�
 
 ## 兼容性
 
-- `dsh.verifiedWith: 0.4.0-rc.1`——v0.5.0 在 DSH 0.4.0-rc.1 的安装源码与自动化测试上核实，通过 235 项自动化测试（194 host + 41 client）。压缩点按宿主当前公式与活引擎配置计算；0.4.0-alpha.1 及以前使用旧公式与旧默认（由 `timer` / `std:timer` 服务键特征自动区分）。
+- `dsh.verifiedWith: 0.4.0-rc.1`——v0.5.1 在 DSH 0.4.0-rc.1 的安装源码与自动化测试上核实，通过 236 项自动化测试（195 host + 41 client）。压缩点按宿主当前公式与活引擎配置计算；0.4.0-alpha.1 及以前使用旧公式与旧默认（由 `timer` / `std:timer` 服务键特征自动区分）。
 - 本版没有在真实模型会话上端到端实跑；具体以对应版本的变更记录为准。dsh 升级后若内部接缝变化（引擎方法改名等），插件 feature-detect **自禁用**（不抛错、不影响 dsh 运行），追踪文件出现 `mount-fail` 事件说明原因。
 - 排查入口：`~/.dsh/refuse-compaction-trace.ndjson`（`mounted` / `mount-fail` / `engine-policy` / `truncation-recovery` 事件）。
 
@@ -429,7 +429,7 @@ provider 明确报「上下文超限」时，DSH 原生溢出恢复会把**整�
 
 ```bash
 npm install --no-save @deepseek-ai/schemastery@^3.18.2   # optional peer；lib 顶层 import 了它，测试挂载路径需要能解析（CI 同款）
-npm test                                                 # 235 条：194 host + 41 client
+npm test                                                 # 236 条：195 host + 41 client
 node scripts/render-demo.mjs                             # 生成 demo.html——双击可看全部 UI 状态与真实动画
 ```
 
