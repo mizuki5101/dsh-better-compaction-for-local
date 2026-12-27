@@ -4,6 +4,28 @@
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-27
+
+### 新增
+
+- 特殊压缩中止或失败后，模型下一步会收到一次性提示：说明中止原因（调用方取消/超时、插件自有超时、上下文不足、provider 错误）、所处阶段、耗时、compactionId，以及溢出接管是否已武装与触发门槛；不再只能凭工具超时和仍然偏高的占用率猜测「没有压缩」。
+- `request_special_compaction` 返回结构化结果：新增 `aborted` / `busy` 结果，以及 `cause`、`phase`、`elapsedMs`、`approvalMs`、`compactionMs`、`compactionId`、`signalSource`、`takeoverArmed` 等字段；已有特殊压缩或溢出接管进行中时返回 `busy`，不再重复审批或并发压缩。
+- `context_headroom` 新增压缩状态：是否有压缩进行中、最近一次特殊压缩的结果/原因/阶段/耗时、溢出接管是否已武装、当前预接管余量与触发门槛、当前档位；同时返回测量时间 `sampledAt`。
+- 特殊压缩在高占用下失败后主动武装溢出接管：下一次压力检查使用 8192 token 的放宽预接管余量（普通为 4096），仍保留档位约束与可行性判定；成功后解除武装。
+- 工具描述与 README 明确：大历史下特殊压缩可能运行数分钟，审批等待和摘要都计入调用方预算；经 `run_code` 调用时必须给足 `timeoutMs`（或直接调用工具）。
+
+### 变更
+
+- 特殊压缩 trace 新增 `self-compact-start`，`self-compact-fail` 带 outcome/cause/phase/耗时/compactionId/信号来源，新增 `self-compact-notice`、`takeover-armed`、`takeover-arm-check`、`takeover-disarmed`、`compaction-defer` 等事件。
+- pre-overflow 退役旧拦截提示条时改用新鲜 `pressureSnapshot`，trace 记录 `occupancySource='fresh-snapshot'`、`usedTokens`、`contextWindow` 与 `sampledAt`。
+- `overflow-takeover` trace/state 区分预检估算 `postTokensEstimate` 与提交后实测 `postTokensMeasured`（含 `postMeasuredAt`），不再把估算值写成含混的 `postTokens`。
+- 更正事件诊断文档对「120 秒插件内部超时」的误归因，并确认 `TAKEOVER_PREEMPT_MARGIN=4096`、`TAKEOVER_ARMED_PREEMPT_MARGIN=8192`。
+
+### 修复
+
+- 特殊压缩进行中（含等待审批）时，同一会话的压力压缩/模型切换压缩会延后（trace `compaction-defer`），不会并发启动第二路压缩。
+- 测试 257 项全绿（215 host + 42 client），新增 7 项覆盖结构化中止、下一步提示、context_headroom 压缩状态、接管武装/档位约束、in-flight busy、错误分类与读数口径。
+
 ## [0.6.0] - 2026-12-27
 
 ### 新增

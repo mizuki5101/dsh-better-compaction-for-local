@@ -9,9 +9,9 @@ v0.4.0 起还带**压缩意图注入**（实验功能，默认关闭）：开启
 
 ## 最近更新
 
+- **0.6.1**：修正特殊压缩的失败反馈——中止/失败后下一个模型 step 会收到一次性提示（原因、阶段、耗时、compactionId、溢出接管是否已武装及门槛），`request_special_compaction` 返回结构化 `aborted`/`busy` 结果，`context_headroom` 增加压缩状态；高占用失败会为下一次压力检查武装更宽的预接管余量，进行中的特殊压缩会阻止重复申请与并发压缩。
 - **0.6.0**：模型自主申请特殊压缩（`request_special_compaction`，压缩意图注入子项，子代理不提供）：主模型可对自己的会话发起带保留意图的特殊压缩，先过会话审批（`ask` 出审批卡；`never` 默认拒绝，可经新开关 `selfCompactNeverAutoApprove` 配置自动放行，默认关）；批准后只压较旧历史、最近 2 步原样保留，不放行自动压缩。
 - **0.5.1**：修复热重载后旧 `webServer` 路由未注销，导致新的 `state.json` 等路由注册失败、旧实例继续响应的问题；从 0.5.0 升级后重启一次 DSH 即可。
-- **0.5.0**：适配 DSH 0.4.0-rc.1：压缩点改为直接读取当前压缩引擎的生效配置（`thresholdRatio` / `headroomTokens` / `modelPolicies`），不再读取或依赖 `dsh-compaction-policy`；DSH 0.4 的 `max-tokens` 截断恢复按普通档位治理，不再误触发溢出接管。
 
 [查看完整更新日志](https://github.com/mizuki5101/dsh-better-compaction-for-local/blob/main/CHANGELOG.md)
 
@@ -245,7 +245,7 @@ tar -xzf dsh-better-compaction-for-local-0.4.1.tgz \
 | `warmupModels` | `*` | 预热生效模型：`provider` 或 `provider/model`，逗号/空格分隔，大小写不敏感子串匹配；`*` 或留空 = 全部模型。例：`basalt/qwen4-basalt-2`。手动 `/warmup` 自检不受此门控 |
 | `contextAware` | `false` | 上下文感知（实验）：当占用越过仪表显示阈值（`compactionPoint × (1 − revealAhead)`）时，每轮首个请求前向模型注入「当前上下文余量还有 N token」（`最大上下文 − 当前已用`）；同一回合内文本冻结。**仅对 `contextAwareModels` 命中的路由生效** |
 | `contextAwareModels` | `*` | 上下文感知生效模型：语法与 `warmupModels` 相同（`provider` / `provider/model` / `*`；例：`basalt/qwen4-basalt-2`） |
-| `contextAwareTool` | `true` | 上下文感知开启且路由命中时，在该 agent 作用域注册 `context_headroom` 工具：执行时实时测量并返回发起调用时的余量/已用/窗口/压缩点/占用率，结果于下一步进入模型上下文 |
+| `contextAwareTool` | `true` | 上下文感知开启且路由命中时，在该 agent 作用域注册 `context_headroom` 工具：执行时实时测量并返回发起调用时的余量/已用/窗口/压缩点/占用率，并附带压缩状态（进行中/最近特殊压缩结果/溢出接管是否武装与触发门槛/档位）与测量时间；结果于下一步进入模型上下文 |
 | `contextAwareNote` | 见源码 | 余量提示模板；占位符 `{remaining}` `{used}` `{window}` `{point}` `{toCompaction}` `{percent}` `{toolHint}` |
 | `finalDefense` | `false` | 最终防线（实验）：模型思考中、或工具结果返回后，若剩余输出空间（窗口 − 已用）≤ 阈值，则向会话插入一条自定义提醒。**仅对 `finalDefenseModels` 命中的路由生效**；超过阈值期间无论由哪种时机触发都只触发一次，占用回落到阈值之外（如压缩成功）后再次超过阈值可再次触发 |
 | `finalDefenseModels` | `*` | 最终防线生效模型：语法与 `warmupModels` 相同（`provider` / `provider/model` / `*`；例：`basalt/qwen4-basalt-2`） |
@@ -273,8 +273,9 @@ provider 明确报「上下文超限」时，DSH 原生溢出恢复会把**整�
 
 - **算法**：接管路径**有意不剪枝**（用户明确要求的修订，覆盖方案 §3「prune 先行」）——旧历史逐字保持上一次请求的原样，只有被拆出保留的最近轮不进摘要输入，最大限度复用前缀 KV 缓存（实测同历史摘要调用 cache ≈187.4k 而非剪枝后的 39.5k；回落原生时仍由原生剪枝）；`selectOverflowCandidates` 按「保留最近 k 轮」k 递增生成切点候选（完整轮边界 → 轮内步边界 → k=0 兜底；按切点去重，绝不切开 tool-call/result 对）；`checkOverflowFeasibility` 对每个候选做三条件判定：① 摘要输入（totalTokens − 保留尾 + 指令估算）+ **最低 4096 摘要输出余量** + 1024 安全边际 ≤ 摘要窗口（0.4.9：原生 maxTokens 只作上界，不全额占用摘要窗口，但必须留够输出——真机 `summaryInput≈198.7k` 时 DSH 把 `max_completion_tokens` 夹到 1 → finish=max-tokens → 截断）；② 摘要输出预估 ≤ 原生 maxTokens 上界；③ 压缩后请求（postTokens = totalTokens − 被压区间 + 摘要预估，另加 1024 安全边际）≤ 请求预算。取第一个可行切点，`engine.compactRegion` 只压 [历史头, 切点)。
 - **溢出预防（0.4.8）**：Basalt 处理必超窗的 400 请求时会把缓存前缀从 19 万级清到只剩系统头附近（~2.7 万）；真机 22588→22590 对比：两者 reasoning_effort 都是 high、messages 0..136 相同、本地模型模板共同前缀 186,978，但 22589 的 400 之后 22590 cache 只剩 26,677。因此 pressure 路径一旦测到 `tokenMeter.totalTokens + 4096 ≥ contextWindow`（0.4.10：2048 在 7d38a5fd 的 used=197,940 处差 12 没触发，下一轮 max_completion_tokens 已被夹成 1；留 4096 与摘要最低输出余量同量级）且 `overflowTakeover` 开启、溢出恢复本就放行的档位，就直接**提前接管**（trace `why:'pre-overflow'`），不再等 400 把缓存清掉；forbid 未开 spareOverflow 仍照旧拦截；距窗口还远的 manual 仍按原档位询问/拦截。
+- **特殊压缩失败后的武装（0.6.1）**：`request_special_compaction` 在高占用下因调用方超时/provider 错误等失败时，若当前档位放行溢出接管，插件会把 `takeoverArmed` 置位；下一个 pressure 检查用 **8192** token 预接管余量（普通 4096；`TAKEOVER_ARMED_PREEMPT_MARGIN`）判断是否提前接管，仍完整走档位约束（forbid 且未开 spareOverflow 不武装）与可行性判定。该放宽只消费一次；成功压缩后解除武装（trace `takeover-armed` / `takeover-arm-check` / `takeover-disarmed`）。
 - **失败回落**：无可行候选（或窗口/预算解析失败、测量与表面不对齐）时记 `overflow-takeover-infeasible` 并回落原生行为——非 forbid 档委托原生溢出恢复；forbid 档按 `spareOverflow` 语义处理。接管过程若抛异常同样降级为委托原生，绝不向调用方抛错。
-- **可观测**：接管成功后 `state.json.overflowTakeover.last` 记录 outcome/keepRounds/start/end/elapsedMs（只保留最后一条）；提示条显示「溢出接管：最近 {k} 轮原样保留，已压缩更早的历史」（calm 灰样式，不拼占用率、无按钮）；trace 记 `overflow-takeover` 事件，`state.json.overflowTakeover.enabled` 报告开关状态。
+- **可观测**：接管成功后 `state.json.overflowTakeover.last` 记录 outcome/keepRounds/start/end/elapsedMs（只保留最后一条）；提示条显示「溢出接管：最近 {k} 轮原样保留，已压缩更早的历史」（calm 灰样式，不拼占用率、无按钮）；trace 记 `overflow-takeover` 事件，`state.json.overflowTakeover.enabled` 报告开关状态。0.6.1 起 `overflow-takeover` trace 区分预检估算 `postTokensEstimate` 与提交后实测 `postTokensMeasured`/`postMeasuredAt`，并带 `armed`/`preemptMargin`。
 - **接管摘要旁路**：compactRegion 期间 `engine.summarize` 被 `takeoverSummaries` 标记接管，走专用 `summarizeTakeover`（ctx.llm.stream）：指令逐字节复刻原生 COMPACTION_INSTRUCTION、不带尾部/引导块，并带会话请求头一致的 `reasoningEffort`（原生 options 缺该字段会使本地引擎前缀 KV 缓存失效）；标记在 finally 删除，窗口外回到引擎默认摘要。标记**按会话 sid 键控**（0.4.6：`serviceFor` 对象身份不稳定，对象键会失配）；接管路径优先用被包装的 engine 实例调 `compactRegion`（仅当它无 `compactRegion` 才经 `resolveEngine(agent)` 兜底），成功 trace 带 `takeoverSummaryFired`/`sameEngine` 诊断字段。自动恢复的 `summarizeWithTail` 亦补带 reasoningEffort。
 - **已知边界**：摘要路由解析与原生同形（engine 配置的 summarizationProvider/Model → 最后 assistant 消息 source → 请求头 → agent 选项），原生输出上界优先读 `modelPolicies` 中匹配摘要路由的 `maxTokens`；接管成功复用原生「刚压缩过」语义（`resumeJustCompactedTurn`），同回合引擎自动压缩不再动手；接管路径有意不剪枝（旧历史保持原状以最大化前缀缓存）；回落原生时由原生 `pruneSession` 剪枝（不收 signal）。
 
@@ -283,7 +284,7 @@ provider 明确报「上下文超限」时，DSH 原生溢出恢复会把**整�
 只对 `contextAwareModels` 命中的路由生效（匹配语义与 `dsh-exa-distill` 的 `models` 相同：`provider` 或 `provider/model`，逗号/空格分隔，大小写不敏感子串；`*`/留空 = 全部）。开启 `contextAware` 后：
 
 - **余量注入**：阈值与仪表完全同式 `totalTokens >= compactionPoint × (1 − revealAhead)`。每轮首个 `agent/pre-step` 现算一次，把「当前上下文余量还有 N token」作为 `systemPrompt.context` 运行时上下文贡献（`<system-reminder>` 用户角色快照，与 `dsh-clock-context` 同机制）送进模型；同一回合内沿用该文本，因此 DSH 的 `RuntimeContextProjection` 不会每步追加一条，下一回合才重算。占用降回阈值以下后文本清空（由 DSH 的快照替换语义覆盖旧值）。
-- **查询工具**：`context_headroom`（可用 `contextAwareTool: false` 关闭）只注册在命中路由的 `agent.ctx.tools` 作用域里——路由不命中时该 agent 完全看不到它；路由切换/开关改动在 pre-step 与 `session/event(model/selection|request/header)` 对账，注册/注销可逆。工具在 `execute` 真正执行的那一刻调 `tokenMeter.measure(session)` 现测：`tool/result` 尚未落盘，所以结果就是「发起调用时」的余量，随工具结果在下一步到达模型。返回 `remainingTokens = contextWindow − totalTokens`、`usedTokens`、`contextWindow`、`compactionPoint`、`tokensToCompactionPoint`、`occupancy`、`percentUsed`、`route`。
+- **查询工具**：`context_headroom`（可用 `contextAwareTool: false` 关闭）只注册在命中路由的 `agent.ctx.tools` 作用域里——路由不命中时该 agent 完全看不到它；路由切换/开关改动在 pre-step 与 `session/event(model/selection|request/header)` 对账，注册/注销可逆。工具在 `execute` 真正执行的那一刻调 `tokenMeter.measure(session)` 现测：`tool/result` 尚未落盘，所以结果就是「发起调用时」的余量，随工具结果在下一步到达模型。返回 `remainingTokens = contextWindow − totalTokens`、`usedTokens`、`contextWindow`、`compactionPoint`、`tokensToCompactionPoint`、`occupancy`、`percentUsed`、`route`、`sampledAt`；0.6.1 起还附带 `compactionInFlight`/`compactionInFlightKind`、最近一次特殊压缩的 outcome/cause/phase/elapsedMs/compactionId/error，以及 `takeoverEnabled`/`takeoverArmed`/`takeoverMarginTokens`/`takeoverThresholdTokens`/`takeoverReady`/`takeoverBlockedByTier`/`tier`。
 - **边界**：拿不到 header/窗口（新会话首步）或测量为 null 时静默不注入，不影响主流程（D3）；模板可经 `contextAwareNote` 改。
 
 ### 预热的生效模型（v0.3.0）
@@ -357,8 +358,10 @@ provider 明确报「上下文超限」时，DSH 原生溢出恢复会把**整�
 - **审批决策**：申请先过会话审批——策略 `ask` 时出审批卡（带 `callId`，卡可挂到流式工具调用上），批准后才执行压缩；策略 `never` 时审批服务默认确定性拒绝，此时若子开关 `selfCompactNeverAutoApprove` 开启，由插件侧旁路自动放行（插件自行写入 `approval/asked` + `approval/decided` 审计对——与服务同款事件类型，经真实会话日志实证可安全落盘），否则照旧拒绝（现状行为）。策略读不到时不旁路、回落审批请求（fail-closed）；审计写入失败同样 fail-closed 报 error。
 - **参数**：`intent` 必填（保留优先级：什么必须保持完整准确、什么是低优先背景）；审批 reason 里带 ≤160 字符的意图摘录（完整意图进摘要提示，审批卡只放摘录）。
 - **执行**：批准后回合内压缩（`engine.compactRegion`），与子代理路径共享 `selectTurnSafeRegion`——只压较旧历史，最近 2 步原文保留；意图经 guideIntent 包装注入摘要请求（`from: 'self-compact-tool'`）；成功后记录 `resumeJustCompactedTurn` / `compacted` 事件并安排预热。**不放行自动压缩**（档位治理照常；本工具只管「模型自己申请的特殊压缩」）。
-- **outcome 如实回报**：`compacted` / `empty`（无可压历史）/ `rejected` / `cancelled` / `unavailable` / `error`（区间失败、审计失败、审批调用异常等），绝不向调用方抛错。
-- **边界**：在 `tools.execute` 内调 `compactRegion` 是结构上安全的新路径（既有调用都在 pre-step）；单元测试覆盖 mock 行为。真机验证已完成（2026-12-27）：`ask` 审批卡、`never` 默认拒绝、`never` + 开关开旁路三条审批路径均在真实会话通过，`tools.execute` 内调 `compactRegion` 的真机时序亦确认。
+- **outcome 如实回报**：`compacted` / `empty`（无可压历史）/ `rejected` / `cancelled` / `unavailable` / `aborted`（执行阶段被信号中止）/ `busy`（已有压缩进行中）/ `error`（区间失败、审计失败、审批调用异常、上下文不足、provider 错误等），绝不向调用方抛错。0.6.1 起中止/错误返回 `cause`（caller-cancelled / caller-timeout / plugin-timeout / context-insufficient / provider-error 等）、`phase`、`elapsedMs`、`approvalMs`、`compactionMs`、`compactionId`、`signalSource`（exec.signal 或 plugin-timeout）、`takeoverArmed` 等字段。
+- **失败反馈（0.6.1）**：终态会写入会话运行时状态（进程内存，插件热重载/DSH 重启后清空）；中止/高占用失败的下一模型 step 会经 `agent.inject` 收到一次提示（source.kind=`refuse-compaction:self-compact-notice`），说明原因、阶段、审批是否通过、摘要运行时长、compactionId、溢出接管是否已武装与门槛，提醒不要仅凭占用仍高判定「没有压缩」。工具调用本身被 `run_code` 超时掐死时，这条提示仍能送达；上下文不足/provider 错误在工具正常返回时也会收到该提示（设计上让模型统一看到失败上下文）。
+- **调用预算**：大历史下该工具可能运行数分钟；经 `run_code` 调用时，审批等待与摘要都计入其 `timeoutMs`，应给足（例如 300000–600000，受宿主上限约束）或直接从顶层调用；不要用短预算包住它。
+- **边界**：在 `tools.execute` 内调 `compactRegion` 是结构上安全的新路径（既有调用都在 pre-step）；单元测试覆盖 mock 行为。0.6.0 真机验证（2026-12-27）：`ask` 审批卡、`never` 默认拒绝、`never` + 开关开旁路三条审批路径均在真实会话通过，`tools.execute` 内调 `compactRegion` 的真机时序亦确认；0.6.1 的中止反馈/接管武装由单元测试覆盖，尚未真机端到端复测。
 
 ## 与 dsh-compaction-policy 的关系（致谢）
 
@@ -372,8 +375,8 @@ provider 明确报「上下文超限」时，DSH 原生溢出恢复会把**整�
 
 ## 兼容性
 
-- `dsh.verifiedWith: 0.4.0-rc.1`——v0.6.0 在 DSH 0.4.0-rc.1 的安装源码与自动化测试上核实，通过 250 项自动化测试（208 host + 42 client）。压缩点按宿主当前公式与活引擎配置计算；0.4.0-alpha.1 及以前使用旧公式与旧默认（由 `timer` / `std:timer` 服务键特征自动区分）。
-- 本版没有在真实模型会话上端到端实跑；具体以对应版本的变更记录为准。dsh 升级后若内部接缝变化（引擎方法改名等），插件 feature-detect **自禁用**（不抛错、不影响 dsh 运行），追踪文件出现 `mount-fail` 事件说明原因。
+- `dsh.verifiedWith: 0.4.0-rc.1`——v0.6.1 在 DSH 0.4.0-rc.1 的安装源码与自动化测试上核实，通过 257 项自动化测试（215 host + 42 client）。压缩点按宿主当前公式与活引擎配置计算；0.4.0-alpha.1 及以前使用旧公式与旧默认（由 `timer` / `std:timer` 服务键特征自动区分）。
+- 0.6.1 的中止反馈与接管武装仅经自动化测试，未在真实模型会话上端到端复跑；0.6.0 的三条审批路径真机验证记录见更新日志。具体以对应版本的变更记录为准。dsh 升级后若内部接缝变化（引擎方法改名等），插件 feature-detect **自禁用**（不抛错、不影响 dsh 运行），追踪文件出现 `mount-fail` 事件说明原因。
 - 排查入口：`~/.dsh/refuse-compaction-trace.ndjson`（`mounted` / `mount-fail` / `engine-policy` / `truncation-recovery` 事件）。
 
 ## 追踪与验证
@@ -389,8 +392,8 @@ provider 明确报「上下文超限」时，DSH 原生溢出恢复会把**整�
 | `tier-armed` / `tier-expired` | 临时窗武装（回合区间）/ 过期自动切回"手动拒绝" |
 | `tier-switch` | 临时档 ≥90% 自动切手动（含占用率） |
 | `global-tier-change` | 设置页改档（from → to，伴随清全部会话覆盖） |
-| `compaction-blocked` | 一次拦截（trigger/via/why/occupancy/expiresAtTurn） |
-| `prompt-event-retired` | 待处理的拦截提示事件退役（reason=`overflow-allow` 溢出恢复被放行 / `compaction-end` 压缩成功落地；带旧事件 turn/occupancy） |
+| `compaction-blocked` | 一次拦截（trigger/via/why/occupancy/expiresAtTurn/sampledAt） |
+| `prompt-event-retired` | 待处理的拦截提示事件退役（reason=`overflow-allow` 溢出恢复被放行 / `compaction-end` 压缩成功落地 / `pre-overflow-takeover` 提前接管；pre-overflow 使用新鲜快照，带 `usedTokens`/`contextWindow`/`sampledAt`/`occupancySource='fresh-snapshot'`） |
 | `link-block` / `link-release` | 联动保持 / 95% 安全阀放行 |
 | `allow-once` / `compact-now` | 提示条按钮动作（compact-now 带 ok/busy） |
 | `turn-recovered` | 冷恢复回合号：内存无 currentTurn 时从持久化日志补成最近闭合回合 + 1（lastClosedTurn/currentTurn/via=agent/state/compact-sp） |
@@ -427,6 +430,11 @@ provider 明确报「上下文超限」时，DSH 原生溢出恢复会把**整�
 | `subagent-compact` | 一次工具调用或排队执行：outcome=`compacted`（via=compactNow 立即 / compactRegion 回合内）/ `queued`（why=running / released / busy）/ `empty` / `dropped`（too-many-attempts / expired / tool-disabled / guided-disabled）；带 intentChars、shadowed、tokens、usedBefore / usedAfter |
 | `subagent-compact-fail` | 排队压缩失败（attempts、dropped 表示是否已丢弃、err） |
 | `subagent-register-error` / `subagent-settle-error` / `subagent-defense-notice-error` | 登记与通知自身异常（已忽略，不影响主流程） |
+| `self-compact-start` / `self-compact-busy` | 特殊压缩开始（意图长度、信号来源、callId）；已有特殊压缩或溢出接管进行中时拒绝新申请（kind/phase/since） |
+| `self-compact` / `self-compact-fail` | 特殊压缩终态：success 带 shadowed/tokens/usedAfter/compactionId/耗时；失败/中止带 outcome、cause、phase、approvalMs、compactionMs、compactionId、signalSource/signalReason |
+| `self-compact-notice` / `self-compact-notice-fail` | 中止/失败后向下一步注入一次性提示（delivered、outcome、cause、takeoverArmed、takeoverArmReason） |
+| `takeover-armed` / `takeover-arm-check` / `takeover-disarmed` | 特殊压缩失败后武装接管（used/window/threshold/margin/sampledAt）；下一个压力检查消费更宽余量（preemptMargin/totalTokens）；压缩成功后解除 |
+| `compaction-defer` | 特殊压缩进行中（含等待审批）时，自动压力/模型切换压缩延后（why=`self-compaction-in-flight`） |
 
 真机验证路径：
 
@@ -441,7 +449,7 @@ provider 明确报「上下文超限」时，DSH 原生溢出恢复会把**整�
 
 ```bash
 npm install --no-save @deepseek-ai/schemastery@^3.18.2   # optional peer；lib 顶层 import 了它，测试挂载路径需要能解析（CI 同款）
-npm test                                                 # 250 条：208 host + 42 client
+npm test                                                 # 257 条：215 host + 42 client
 node scripts/render-demo.mjs                             # 生成 demo.html——双击可看全部 UI 状态与真实动画
 ```
 

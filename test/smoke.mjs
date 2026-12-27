@@ -4688,11 +4688,32 @@ function makeApprovalMock({ policy = 'ask', overridePolicy, overrideThrows = fal
 }
 
 /** 自主压缩 harness：主会话表面（3 回合）+ 审批 mock；agent/created 触发注册对账。 */
-function selfHarness({ guidedCompaction = true, selfCompactNeverAutoApprove = false, approval, surfaceEvents = childThreeTurnSurface(), engine, tokens = 72000 } = {}) {
+function selfHarness({
+  guidedCompaction = true,
+  selfCompactNeverAutoApprove = false,
+  approval,
+  surfaceEvents = childThreeTurnSurface(),
+  engine,
+  tokens = 72000,
+  contextWindow = 100000,
+  overflowTakeover = false,
+  spareOverflow = false,
+  tier = 'off',
+  contextAware = false,
+  tokensByNode,
+  llmStream,
+} = {}) {
   const h = mockHarness({
     guidedCompaction,
     selfCompactNeverAutoApprove,
     tokens,
+    contextWindow,
+    overflowTakeover,
+    spareOverflow,
+    tier,
+    contextAware,
+    ...(tokensByNode === undefined ? {} : { tokensByNode }),
+    ...(llmStream === undefined ? {} : { llmStream }),
     surfaceEvents,
     ...(engine === undefined ? {} : { engine }),
     approvalMock: approval,
@@ -4907,3 +4928,258 @@ test('state.json：guide.selfCompactNeverAutoApprove 随配置与总开关', asy
   assert.equal(s3.json.guide.selfCompactNeverAutoApprove, false, '总开关关闭 → false')
 })
 
+/* -------------------------------------------------------------------------- */
+/* 19. 0.6.1：特殊压缩中止、结构化原因、接管武装与观测口径                     */
+/* -------------------------------------------------------------------------- */
+
+test('0.6.1 特殊压缩：执行阶段被调用方取消 → aborted/cause/phase/compactionId + 持久状态 + 下一步提示 + 武装接管', async () => {
+  const approval = makeApprovalMock({ policy: 'ask', outcome: 'allowed-once' })
+  const engine = makeEngine()
+  let startedResolve
+  const started = new Promise((resolve) => { startedResolve = resolve })
+  engine.compactRegion = async (start, end, agent, signal) => {
+    agent.session.append('compaction/start', { compactionId: 'cmp-abort-1', turn: 1 })
+    startedResolve()
+    await new Promise((resolve, reject) => {
+      if (signal.aborted) reject(new Error('Request was aborted'))
+      else signal.addEventListener('abort', () => reject(new Error('Request was aborted')), { once: true })
+    })
+  }
+  const h = selfHarness({
+    approval, engine, tokens: 194811, contextWindow: 200000,
+    overflowTakeover: true, tier: 'manual', contextAware: true,
+  })
+  const controller = new AbortController()
+  const pending = selfToolOf(h).def.execute({ intent: '保留 0.6.1 设计与实测结论' }, {
+    agent: h.agent, callId: 'call-abort-1', signal: controller.signal,
+  })
+  await started
+  controller.abort('run_code settled')
+  const value = await pending
+  assert.equal(value.outcome, 'aborted')
+  assert.equal(value.cause, 'caller-cancelled')
+  assert.equal(value.phase, 'summarize')
+  assert.equal(value.compactionId, 'cmp-abort-1')
+  assert.equal(value.signalSource, 'exec.signal')
+  assert.equal(value.signalReason, 'run_code settled')
+  assert.equal(value.takeoverArmed, true)
+  assert.equal(value.takeoverMarginTokens, 8192)
+  assert.equal(value.takeoverThresholdTokens, 200000 - 8192)
+  assert.ok(Number.isFinite(value.elapsedMs) && value.elapsedMs >= 0)
+  assert.ok(Number.isFinite(value.approvalMs) && Number.isFinite(value.compactionMs))
+
+  const events = traceEvents(h.traceStart)
+  assert.ok(events.some(e => e.ev === 'self-compact-start' && e.signalSource === 'exec.signal'))
+  const fail = events.find(e => e.ev === 'self-compact-fail')
+  assert.equal(fail.outcome, 'aborted')
+  assert.equal(fail.cause, 'caller-cancelled')
+  assert.equal(fail.phase, 'summarize')
+  assert.equal(fail.compactionId, 'cmp-abort-1')
+  assert.ok(events.some(e => e.ev === 'takeover-armed' && e.usedTokens === 194811 && e.thresholdTokens === 191808))
+
+  assert.equal(h.agent.injects.length, 1, '下一步注入恰好一次')
+  const msg = h.agent.injects[0]
+  assert.equal(msg.source.kind, 'refuse-compaction:self-compact-notice')
+  const text = msg.content[0].text
+  assert.match(text, /调用方取消/)
+  assert.match(text, /审批已通过/)
+  assert.match(text, /溢出接管已武装/)
+  assert.match(text, /下一次压力检查会尝试接管/)
+  assert.match(text, /仍取决于档位约束和可行性判定/)
+  assert.doesNotMatch(text, /一定会/)
+  assert.match(text, /本次特殊压缩没有提交/)
+  assert.match(text, /不要仅凭此刻占用率仍高就判定/)
+
+  const tool = h.toolRegistrations.find(r => r.def.name === 'context_headroom').def
+  const hr = await tool.execute({}, { agent: h.agent, signal: new AbortController().signal })
+  assert.equal(hr.compactionInFlight, false)
+  assert.equal(hr.lastSelfCompactionOutcome, 'aborted')
+  assert.equal(hr.lastSelfCompactionCause, 'caller-cancelled')
+  assert.equal(hr.lastSelfCompactionPhase, 'summarize')
+  assert.equal(hr.lastSelfCompactionCompactionId, 'cmp-abort-1')
+  assert.equal(hr.takeoverEnabled, true)
+  assert.equal(hr.takeoverArmed, true)
+  assert.equal(hr.takeoverThresholdTokens, 191808)
+  assert.equal(hr.takeoverMarginTokens, 8192)
+  assert.equal(hr.takeoverReady, true)
+  assert.ok(hr.sampledAt > 0)
+  const rendered = tool.output.render({}, hr)[0].text
+  assert.match(rendered, /最近一次特殊压缩：aborted/)
+  assert.match(rendered, /溢出接管已武装/)
+  assert.match(rendered, /触发门槛 totalTokens ≥ 191808/)
+})
+
+test('0.6.1 接管武装：下一次 pressure 检查用 8192 放宽门槛，并保留档位与可行性判定', async () => {
+  const streamCalls = []
+  const engine = makeEngine()
+  const originalCompact = engine.compactRegion.bind(engine)
+  let mode = 'abort'
+  let startedResolve
+  const started = new Promise((resolve) => { startedResolve = resolve })
+  engine.compactRegion = async (start, end, agent, signal) => {
+    if (mode === 'abort') {
+      agent.session.append('compaction/start', { compactionId: 'cmp-arm-1', turn: 1 })
+      startedResolve()
+      await new Promise((resolve, reject) => {
+        signal.addEventListener('abort', () => reject(new Error('Request was aborted')), { once: true })
+      })
+      return undefined
+    }
+    return originalCompact(start, end, agent, signal)
+  }
+  const h = selfHarness({
+    approval: makeApprovalMock(), engine, tokens: 94000, contextWindow: 100000,
+    overflowTakeover: true, tier: 'manual', tokensByNode: [100, 12000, 8000, 12000, 8000, 15000, 8000],
+    llmStream: makeTakeoverStream(streamCalls),
+  })
+  const controller = new AbortController()
+  const pending = selfToolOf(h).def.execute({ intent: 'x' }, { agent: h.agent, signal: controller.signal })
+  await started
+  controller.abort('run_code settled')
+  const value = await pending
+  assert.equal(value.outcome, 'aborted')
+  assert.equal(value.takeoverArmed, true, '94000 + 8192 越过 100000，武装接管')
+  assert.equal(h.agent.injects.length, 1)
+  assert.match(h.agent.injects[0].content[0].text, /溢出接管已武装/)
+
+  mode = 'normal'
+  const result = await attemptPressure(h)
+  assert.ok(result, '武装后下一个 pressure 检查触发接管')
+  const events = traceEvents(h.traceStart)
+  assert.ok(events.some(e => e.ev === 'takeover-arm-check' && e.preemptMargin === 8192 && e.totalTokens === 94000))
+  const takeover = events.find(e => e.ev === 'overflow-takeover')
+  assert.ok(takeover)
+  assert.equal(takeover.why, 'pre-overflow')
+  assert.equal(takeover.armed, true)
+  assert.equal(takeover.preemptMargin, 8192)
+  assert.equal(h.engine.ifNeededCalls.length, 0, '武装接管仍走接管路径，不回落原生')
+})
+
+test('0.6.1 接管武装：forbid 且未开启 spareOverflow 不武装，提示明确档位会拦截', async () => {
+  const engine = makeEngine()
+  let startedResolve
+  const started = new Promise((resolve) => { startedResolve = resolve })
+  engine.compactRegion = async (start, end, agent, signal) => {
+    agent.session.append('compaction/start', { compactionId: 'cmp-forbid-1', turn: 1 })
+    startedResolve()
+    await new Promise((resolve, reject) => {
+      signal.addEventListener('abort', () => reject(new Error('Request was aborted')), { once: true })
+    })
+  }
+  const h = selfHarness({
+    approval: makeApprovalMock(), engine, tokens: 194811, contextWindow: 200000,
+    overflowTakeover: true, tier: 'forbid', spareOverflow: false,
+  })
+  const controller = new AbortController()
+  const pending = selfToolOf(h).def.execute({ intent: 'x' }, { agent: h.agent, signal: controller.signal })
+  await started
+  controller.abort('run_code settled')
+  const value = await pending
+  assert.equal(value.outcome, 'aborted')
+  assert.equal(value.takeoverArmed, undefined, '档位约束优先，不武装')
+  assert.equal(h.agent.injects.length, 1)
+  assert.match(h.agent.injects[0].content[0].text, /当前档位会拦截溢出接管/)
+  assert.equal(traceEvents(h.traceStart).some(e => e.ev === 'takeover-armed'), false)
+})
+
+test('0.6.1 特殊压缩：in-flight 防重试，context_headroom 可见进行中状态', async () => {
+  const approval = makeApprovalMock()
+  let release
+  const gate = new Promise((resolve) => { release = resolve })
+  approval.request = async (req) => {
+    approval.requests.push(req)
+    await gate
+    return 'rejected'
+  }
+  const h = selfHarness({ approval, contextAware: true })
+  const tool = selfToolOf(h).def
+  const first = tool.execute({ intent: 'first' }, { agent: h.agent, signal: new AbortController().signal })
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.equal(approval.requests.length, 1)
+  const second = await tool.execute({ intent: 'second' }, { agent: h.agent, signal: new AbortController().signal })
+  assert.equal(second.outcome, 'busy')
+  assert.equal(second.cause, 'busy')
+  assert.equal(approval.requests.length, 1, '进行中时不得再弹审批')
+  const hrTool = h.toolRegistrations.find(r => r.def.name === 'context_headroom').def
+  const hr = await hrTool.execute({}, { agent: h.agent, signal: new AbortController().signal })
+  assert.equal(hr.compactionInFlight, true)
+  assert.equal(hr.compactionInFlightKind, 'self-compaction')
+  release()
+  const firstValue = await first
+  assert.equal(firstValue.outcome, 'rejected')
+  assert.equal(h.agent.injects.length, 0, '正常拒绝不注入中止提示')
+  const after = await hrTool.execute({}, { agent: h.agent, signal: new AbortController().signal })
+  assert.equal(after.compactionInFlight, false)
+  assert.equal(after.lastSelfCompactionOutcome, 'rejected')
+  assert.equal(after.lastSelfCompactionPhase, 'approval')
+})
+
+test('0.6.1 特殊压缩：provider/上下文错误按错误码分类，未知错误不冒充 provider', async () => {
+  const cases = [
+    [Object.assign(new Error('input too large'), { code: 'COMPACTION_SUMMARY_TOO_LARGE' }), 'context-insufficient'],
+    [Object.assign(new Error('context length exceeded'), { code: 'CONTEXT_WINDOW_EXCEEDED' }), 'context-insufficient'],
+    [Object.assign(new Error('upstream 503'), { code: 'PROVIDER_ERROR', name: 'LlmError' }), 'provider-error'],
+    [new Error('boom'), 'unknown'],
+  ]
+  for (const [err, cause] of cases) {
+    const engine = makeEngine({ failRegion: err })
+    const h = selfHarness({ approval: makeApprovalMock(), engine })
+    const value = await selfToolOf(h).def.execute({ intent: 'x' }, { agent: h.agent, signal: new AbortController().signal })
+    assert.equal(value.outcome, 'error')
+    assert.equal(value.cause, cause)
+    const fail = traceEvents(h.traceStart).find(e => e.ev === 'self-compact-fail')
+    assert.equal(fail.cause, cause)
+  }
+})
+
+test('0.6.1 特殊压缩：无 exec.signal 时自有超时标记 plugin-timeout，不误报调用方取消', async () => {
+  const engine = makeEngine()
+  engine.compactRegion = async () => {
+    throw new DOMException('The operation was aborted due to timeout', 'TimeoutError')
+  }
+  const h = selfHarness({ approval: makeApprovalMock(), engine })
+  const value = await selfToolOf(h).def.execute({ intent: 'x' }, { agent: h.agent })
+  assert.equal(value.outcome, 'error')
+  assert.equal(value.cause, 'plugin-timeout')
+  assert.equal(value.phase, 'summarize')
+  const fail = traceEvents(h.traceStart).find(e => e.ev === 'self-compact-fail')
+  assert.equal(fail.cause, 'plugin-timeout')
+})
+
+test('0.6.1 读数口径：pre-overflow 退役旧提示条用新鲜快照并记录 sampledAt；postTokens 区分预检与实测', async () => {
+  const streamCalls = []
+  const surface = takeoverSurface()
+  const nodeTokens = [100, 20000, 25000, 20000, 25000]
+  const h = mockHarness({
+    tier: 'manual', overflowTakeover: true, contextWindow: 100000,
+    tokens: 94000, tokensByNode: nodeTokens, surfaceEvents: surface,
+    llmStream: makeTakeoverStream(streamCalls),
+  })
+  await preStep(h, 1)
+  assert.equal(await attemptPressure(h), null, '94000 未达到普通 4096 余量门槛 → manual 拦截')
+  const ask = traceEvents(h.traceStart).find(e => e.ev === 'compaction-blocked' && e.why === 'manual-ask')
+  assert.ok(ask)
+  assert.ok(Math.abs(ask.occupancy - 0.94) < 1e-9)
+  const nodeSeqs = surface.map(entry => entry.seq)
+  h.ctx.tokenMeter.measure = () => ({
+    totalTokens: 97000,
+    nodes: nodeSeqs.map((seq, index) => ({ seq, tokens: nodeTokens[index], heuristicTokens: nodeTokens[index] })),
+  })
+  const result = await attemptPressure(h)
+  assert.ok(result)
+  const events = traceEvents(h.traceStart)
+  const retired = events.find(e => e.ev === 'prompt-event-retired' && e.reason === 'pre-overflow-takeover')
+  assert.ok(retired)
+  assert.ok(Math.abs(retired.occupancy - 0.97) < 1e-9, '使用新鲜占用率，而不是旧的 0.94')
+  assert.equal(retired.usedTokens, 97000)
+  assert.equal(retired.contextWindow, 100000)
+  assert.equal(retired.occupancySource, 'fresh-snapshot')
+  assert.ok(retired.sampledAt > 0)
+  const takeover = events.find(e => e.ev === 'overflow-takeover')
+  assert.ok(takeover)
+  assert.ok(Number.isFinite(takeover.postTokensEstimate))
+  assert.equal(takeover.postTokensMeasured, 97000)
+  assert.ok(takeover.postMeasuredAt > 0)
+  assert.equal(takeover.postTokens, undefined, '旧的歧义字段不再写入 trace')
+  assert.equal(takeover.armed, false)
+})
