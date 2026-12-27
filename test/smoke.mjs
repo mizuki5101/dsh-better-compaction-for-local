@@ -52,16 +52,18 @@ function cell(value) {
   return { get: () => value }
 }
 
-function makeConfig({ tier = 'off', spareOverflow = false, overflowTakeover = false, promptBar = true, guidedCompaction = false, guidedKeepRounds = 1, subagentCompactTool = true, selfCompactNeverAutoApprove = false, tierThrows = false, autoResume = 'off', autoResumeMax = 2, autoResumeMinTail = 8192, outputGuard = 'auto', warmup = false, warmupIdleMs = 3000, warmupAwaitMaxMs = 60000, warmupModels = '*', contextAware = false, contextAwareModels = '*', contextAwareTool = true, contextAwareNote, finalDefense = false, finalDefenseModels = '*', finalDefensePercent = 0, finalDefenseTokens = 0, finalDefenseNote } = {}) {
+function makeConfig({ tier = 'off', spareOverflow = false, overflowTakeover = false, promptBar = true, guidedCompaction = false, guidedKeepRounds = 1, subagentCompactTool = true, selfCompactNeverAutoApprove = false, selfCompactTool = true, tierThrows = false, autoResume = 'off', autoResumeMax = 2, autoResumeMinTail = 8192, outputGuard = 'auto', warmup = false, warmupIdleMs = 3000, warmupAwaitMaxMs = 60000, warmupModels = '*', contextAware = false, contextAwareModels = '*', contextAwareTool = true, contextAwareNote, finalDefense = false, finalDefenseModels = '*', finalDefensePercent = 0, finalDefenseTokens = 0, finalDefenseNote } = {}) {
   return {
     tier: tierThrows ? { get() { throw new Error('cell exploded') } } : cell(tier),
     spareOverflow: cell(spareOverflow),
     overflowTakeover: cell(overflowTakeover),
     promptBar: cell(promptBar),
-    guidedCompaction: cell(guidedCompaction),
+    // guidedCompaction / selfCompactTool 传 null = 配置里完全不写该键（验证默认值语义）。
+    ...(guidedCompaction === null ? {} : { guidedCompaction: cell(guidedCompaction) }),
     guidedKeepRounds: cell(guidedKeepRounds),
     subagentCompactTool: cell(subagentCompactTool),
     selfCompactNeverAutoApprove: cell(selfCompactNeverAutoApprove),
+    ...(selfCompactTool === null ? {} : { selfCompactTool: cell(selfCompactTool) }),
     autoResume: cell(autoResume),
     autoResumeMax: cell(autoResumeMax),
     autoResumeMinTail: cell(autoResumeMinTail),
@@ -173,6 +175,7 @@ function mockHarness({
   guidedKeepRounds = 1,
   subagentCompactTool = true,
   selfCompactNeverAutoApprove = false,
+  selfCompactTool = true,
   approvalMock,
   agentOrigin,
   engine,
@@ -374,7 +377,7 @@ function mockHarness({
       },
     },
   }
-  const config = makeConfig({ tier, spareOverflow, overflowTakeover, promptBar, guidedCompaction, guidedKeepRounds, subagentCompactTool, selfCompactNeverAutoApprove, tierThrows, autoResume, autoResumeMax, autoResumeMinTail, outputGuard, warmup, warmupIdleMs, warmupAwaitMaxMs, warmupModels, contextAware, contextAwareModels, contextAwareTool, contextAwareNote, finalDefense, finalDefenseModels, finalDefensePercent, finalDefenseTokens, finalDefenseNote })
+  const config = makeConfig({ tier, spareOverflow, overflowTakeover, promptBar, guidedCompaction, guidedKeepRounds, subagentCompactTool, selfCompactNeverAutoApprove, selfCompactTool, tierThrows, autoResume, autoResumeMax, autoResumeMinTail, outputGuard, warmup, warmupIdleMs, warmupAwaitMaxMs, warmupModels, contextAware, contextAwareModels, contextAwareTool, contextAwareNote, finalDefense, finalDefenseModels, finalDefensePercent, finalDefenseTokens, finalDefenseNote })
   apply(ctx, config)
   /** 只追加到原始事件日志（不伪装成 surface 节点），用于模拟磁盘恢复的历史 turn/end 等。 */
   const appendLogEvent = (entry) => {
@@ -2709,10 +2712,10 @@ test('最终防线：state.json 上报最终防线状态（enabled/models/percen
 /* 15. 可引导压缩（guided compaction）：自动保留最近 N 轮 + 用户意图注入           */
 /* -------------------------------------------------------------------------- */
 
-test('压缩意图注入：实验开关默认关闭（false），guidedKeepRounds 默认 1', () => {
+test('压缩意图注入：总开关默认开启（true），guidedKeepRounds 默认 1', () => {
   const cfg = Config({})
   assert.equal(typeof cfg.guidedCompaction.get, 'function', 'guidedCompaction 是 volatile 活单元格')
-  assert.equal(cfg.guidedCompaction.get(), false, '压缩意图注入实验功能默认关闭')
+  assert.equal(cfg.guidedCompaction.get(), true, '压缩意图注入默认开启')
   assert.equal(typeof cfg.guidedKeepRounds.get, 'function')
   assert.equal(cfg.guidedKeepRounds.get(), 1)
 })
@@ -3220,22 +3223,35 @@ test('压缩意图注入：最近轮参考超过 8000 字符时只保留尾部�
   assert.ok(!guide.includes('HEAD_MARKER_'), '截断只保留最近的部分')
 })
 
-test('压缩意图注入默认关闭：摘要请求不做任何注入（原 input 原样委托），mounted 记录开关状态', async () => {
-  const h = mockHarness({ tier: 'off', surfaceEvents: twoTurnSurface() })
+test('压缩意图注入显式关闭：摘要请求不做任何注入（原 input 原样委托），mounted 记录开关状态', async () => {
+  const h = mockHarness({ tier: 'off', guidedCompaction: false, surfaceEvents: twoTurnSurface() })
   const input = twoTurnInput()
   await h.engine.summarize(input, h.agent, new AbortController().signal)
   assert.equal(h.engine.summarizeCalls.length, 1)
-  assert.equal(h.engine.summarizeCalls[0].input, input, '默认关闭：原 input 原样传给原生 summarize')
+  assert.equal(h.engine.summarizeCalls[0].input, input, '显式关闭：原 input 原样传给原生 summarize')
   assert.equal(h.engine.summarizeCalls[0].input.messages.length, 4)
   assert.ok(!JSON.stringify(h.engine.summarizeCalls[0].input).includes('COMPACTION GUIDANCE'))
   assert.equal(traceEvents(h.traceStart).filter(e => e.ev === 'guide-summary-inject').length, 0, '关闭时不记录注入')
   const mounted = traceEvents(h.traceStart).find(e => e.ev === 'mounted')
-  assert.equal(mounted.guidedCompaction, false, 'mounted trace 记录实验关闭')
+  assert.equal(mounted.guidedCompaction, false, 'mounted trace 记录显式关闭')
   assert.equal(mounted.guidedKeepRounds, 1)
 })
 
-test('压缩意图注入默认关闭：guide/begin 与 guide/commit 被拒（disabled），不压缩不进入引导态；guide/cancel 幂等', async () => {
-  const h = mockHarness({ tier: 'manual', tokens: 90000, surfaceEvents: twoTurnSurface() })
+test('压缩意图注入：配置缺省（undefined）视为默认开启（mounted、摘要自动参考、state.json）', async () => {
+  const h = mockHarness({ tier: 'off', guidedCompaction: null, surfaceEvents: twoTurnSurface() })
+  const mounted = traceEvents(h.traceStart).find(e => e.ev === 'mounted')
+  assert.equal(mounted.guidedCompaction, true, '缺省视为开启')
+  const input = twoTurnInput()
+  await h.engine.summarize(input, h.agent, new AbortController().signal)
+  assert.notEqual(h.engine.summarizeCalls[0].input, input, '开启后构造新的摘要输入')
+  assert.match(JSON.stringify(h.engine.summarizeCalls[0].input.messages), /Recent-rounds reference/)
+  assert.ok(traceEvents(h.traceStart).some(e => e.ev === 'guide-summary-inject' && e.rounds === 1))
+  const st = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=1` })
+  assert.equal(st.json.guide.enabled, true, 'state.json guide.enabled=true')
+})
+
+test('压缩意图注入显式关闭：guide/begin 与 guide/commit 被拒（disabled），不压缩不进入引导态；guide/cancel 幂等', async () => {
+  const h = mockHarness({ tier: 'manual', tokens: 90000, guidedCompaction: false, surfaceEvents: twoTurnSurface() })
   await preStep(h, 1)
   await preStep(h, 1)
   assert.equal(await attemptPressure(h), null)
@@ -4595,7 +4611,7 @@ test('子代理压缩工具开关：schema 默认开启；意图注入开启且�
   const cfg = Config({})
   assert.equal(typeof cfg.subagentCompactTool.get, 'function', 'subagentCompactTool 是 volatile 活单元格')
   assert.equal(cfg.subagentCompactTool.get(), true, '默认开启')
-  assert.equal(cfg.guidedCompaction.get(), false, '总开关仍默认关闭')
+  assert.equal(cfg.guidedCompaction.get(), true, '总开关默认开启')
   assert.equal(cfg.guidedKeepRounds.get(), 1, '最近 N 轮参考不受影响')
   const toolOff = subagentHarness({ guidedCompaction: true, subagentCompactTool: false })
   assert.equal(toolOff.toolRegistrations.some(r => r.def.name === 'compact_subagent'), false, '子开关关闭 → 不注册工具')
@@ -4691,6 +4707,9 @@ function makeApprovalMock({ policy = 'ask', overridePolicy, overrideThrows = fal
 function selfHarness({
   guidedCompaction = true,
   selfCompactNeverAutoApprove = false,
+  selfCompactTool = true,
+  finalDefense = false,
+  finalDefenseModels = '*',
   approval,
   surfaceEvents = childThreeTurnSurface(),
   engine,
@@ -4706,6 +4725,9 @@ function selfHarness({
   const h = mockHarness({
     guidedCompaction,
     selfCompactNeverAutoApprove,
+    selfCompactTool,
+    finalDefense,
+    finalDefenseModels,
     tokens,
     contextWindow,
     overflowTakeover,
@@ -4767,7 +4789,7 @@ test('selfCompactNeverAutoApprove：schema 默认关闭且为活单元格', () =
   const cfg = Config({})
   assert.equal(typeof cfg.selfCompactNeverAutoApprove.get, 'function', 'selfCompactNeverAutoApprove 是 volatile 活单元格')
   assert.equal(cfg.selfCompactNeverAutoApprove.get(), false, '默认关闭')
-  assert.equal(cfg.guidedCompaction.get(), false, '总开关仍默认关闭')
+  assert.equal(cfg.guidedCompaction.get(), true, '总开关默认开启')
 })
 
 test('request_special_compaction：ask 策略 + 默认开关 → 走审批请求；批准后回合内压缩并注入意图', async () => {
@@ -4929,7 +4951,104 @@ test('state.json：guide.selfCompactNeverAutoApprove 随配置与总开关', asy
 })
 
 /* -------------------------------------------------------------------------- */
-/* 19. 0.6.1：特殊压缩中止、结构化原因、接管武装与观测口径                     */
+/* 19. 0.6.2：selfCompactTool 开关与工具描述的路由联动                          */
+/* -------------------------------------------------------------------------- */
+
+test('0.6.2 selfCompactTool：schema 默认开启且为活单元格；guidedCompaction 默认开', () => {
+  const cfg = Config({})
+  assert.equal(typeof cfg.selfCompactTool.get, 'function', 'selfCompactTool 是 volatile 活单元格')
+  assert.equal(cfg.selfCompactTool.get(), true, '模型自主申请特殊压缩工具默认开启')
+  assert.equal(cfg.guidedCompaction.get(), true, '压缩意图注入默认开启')
+})
+
+test('0.6.2 selfCompactTool：默认开启才注册；关闭即撤销并拒绝旧定义；缺省视为开', async () => {
+  const off = selfHarness({ approval: makeApprovalMock(), selfCompactTool: false })
+  assert.equal(off.toolRegistrations.some(r => r.def.name === 'request_special_compaction'), false, '子开关关闭 → 不注册')
+  const omitted = selfHarness({ approval: makeApprovalMock(), selfCompactTool: null })
+  selfToolOf(omitted)
+  const on = selfHarness({ approval: makeApprovalMock() })
+  const record = selfToolOf(on)
+  // 运行中关闭：下一次对账撤销；已持有旧定义再调用也明确返回已关闭。
+  on.config.selfCompactTool = cell(false)
+  on.listeners['agent/created']({ agent: on.agent })
+  assert.equal(record.disposed, true, '关闭子开关后撤销注册')
+  const value = await record.def.execute({ intent: 'x' }, { agent: on.agent, signal: new AbortController().signal })
+  assert.equal(value.outcome, 'error')
+  assert.match(value.error, /「压缩意图注入：模型自主申请特殊压缩工具」已关闭/)
+  assert.equal(on.session.appends.length, 0, '不进入审批、不写审计')
+  assert.equal(on.engine.regionCalls.length, 0, '不执行压缩')
+})
+
+test('0.6.2 selfCompactTool：工具描述按最终防线开关与当前路由追加英文联动句', () => {
+  const hint = 'When context headroom is low, prioritize completing the handoff first, then try calling this tool to steer the compaction direction.'
+  const plain = selfToolOf(selfHarness({ approval: makeApprovalMock(), finalDefense: false })).def
+  assert.equal(plain.description.includes(hint), false, '最终防线关闭 → 不追加联动句')
+  const hit = selfToolOf(selfHarness({
+    approval: makeApprovalMock(), finalDefense: true, finalDefenseModels: 'test-provider/test-model',
+  })).def
+  assert.ok(hit.description.includes(hint), '最终防线开启且路由命中 → 追加联动句')
+  const miss = selfToolOf(selfHarness({
+    approval: makeApprovalMock(), finalDefense: true, finalDefenseModels: 'other/model',
+  })).def
+  assert.equal(miss.description.includes(hint), false, '最终防线开启但路由不命中 → 不追加')
+  const defHit = selfToolOf(selfHarness({ approval: makeApprovalMock(), finalDefense: true })).def
+  assert.ok(defHit.description.includes(hint), 'finalDefenseModels=* 时缺省路由也命中')
+})
+
+test('0.6.2 selfCompactTool：最终防线开关或路由变化导致描述变化时撤销并重注册', () => {
+  const hint = 'When context headroom is low, prioritize completing the handoff first, then try calling this tool to steer the compaction direction.'
+  const h = selfHarness({ approval: makeApprovalMock(), finalDefense: false })
+  const first = selfToolOf(h)
+  assert.equal(first.def.description.includes(hint), false)
+  const before = h.toolRegistrations.filter(r => r.def.name === 'request_special_compaction').length
+  h.listeners['agent/created']({ agent: h.agent })
+  assert.equal(h.toolRegistrations.filter(r => r.def.name === 'request_special_compaction').length, before, '描述未变化不重注册')
+  assert.equal(first.disposed, false)
+  h.config.finalDefense = cell(true)
+  h.listeners['agent/created']({ agent: h.agent })
+  assert.equal(first.disposed, true, '旧描述注册已撤销')
+  const second = h.toolRegistrations.filter(r => r.def.name === 'request_special_compaction').at(-1)
+  assert.notEqual(second, first, '按新描述重注册')
+  assert.ok(second.def.description.includes(hint), '新描述含联动句')
+  assert.ok(traceEvents(h.traceStart).some(e => e.ev === 'self-compact-tool-unregistered' && e.reason === 'description-changed'))
+  assert.ok(traceEvents(h.traceStart).some(e => e.ev === 'self-compact-tool-registered' && e.reason === 'description-changed'))
+  // 路由不再命中最终防线生效模型 → 描述变回无联动句，同样触发重注册。
+  h.config.finalDefenseModels = cell('other/model')
+  h.listeners['agent/created']({ agent: h.agent })
+  assert.equal(second.disposed, true, '路由变化后旧注册已撤销')
+  const third = h.toolRegistrations.filter(r => r.def.name === 'request_special_compaction').at(-1)
+  assert.notEqual(third, second)
+  assert.equal(third.def.description.includes(hint), false, '路由不命中后又去掉联动句')
+  // 恢复命中当前路由，再改动 agent 的当前路由 → 描述随路由变化再次重注册。
+  h.config.finalDefenseModels = cell('test-provider/test-model')
+  h.listeners['agent/created']({ agent: h.agent })
+  assert.equal(third.disposed, true, '恢复命中后旧注册已撤销')
+  const fourth = h.toolRegistrations.filter(r => r.def.name === 'request_special_compaction').at(-1)
+  assert.ok(fourth.def.description.includes(hint), '当前路由命中 → 带联动句')
+  h.agent.model.current = () => ({ provider: 'other', model: 'other-model' })
+  h.listeners['agent/created']({ agent: h.agent })
+  assert.equal(fourth.disposed, true, '当前路由变化后旧注册已撤销')
+  const fifth = h.toolRegistrations.filter(r => r.def.name === 'request_special_compaction').at(-1)
+  assert.equal(fifth.def.description.includes(hint), false, '当前路由不再命中 → 去掉联动句')
+})
+
+test('state.json：guide.selfCompactTool 随配置与总开关', async () => {
+  const on = selfHarness({})
+  const s1 = await callRoute(on, '/refuse-compaction/state.json', { query: `sessionId=${on.sid}&turn=1` })
+  assert.equal(s1.json.guide.selfCompactTool, true, '默认开')
+  const omitted = selfHarness({ selfCompactTool: null })
+  const s2 = await callRoute(omitted, '/refuse-compaction/state.json', { query: `sessionId=${omitted.sid}&turn=1` })
+  assert.equal(s2.json.guide.selfCompactTool, true, '缺省也视为开')
+  const off = selfHarness({ selfCompactTool: false })
+  const s3 = await callRoute(off, '/refuse-compaction/state.json', { query: `sessionId=${off.sid}&turn=1` })
+  assert.equal(s3.json.guide.selfCompactTool, false, '子开关关闭 → false')
+  const gated = selfHarness({ guidedCompaction: false })
+  const s4 = await callRoute(gated, '/refuse-compaction/state.json', { query: `sessionId=${gated.sid}&turn=1` })
+  assert.equal(s4.json.guide.selfCompactTool, false, '总开关关闭 → false')
+})
+
+/* -------------------------------------------------------------------------- */
+/* 20. 0.6.1：特殊压缩中止、结构化原因、接管武装与观测口径                     */
 /* -------------------------------------------------------------------------- */
 
 test('0.6.1 特殊压缩：执行阶段被调用方取消 → aborted/cause/phase/compactionId + 持久状态 + 下一步提示 + 武装接管', async () => {

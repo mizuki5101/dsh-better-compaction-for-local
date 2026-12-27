@@ -4,6 +4,21 @@
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-27
+
+### 新增
+
+- 设置页「压缩意图注入」新增子开关「模型自主申请特殊压缩工具」（`selfCompactTool`，默认开启）：关闭后主模型不再看到 `request_special_compaction`（子代理依旧不提供）；运行中关闭会立即撤销工具，已持有旧定义的调用返回「已关闭」，不进入审批、不压缩。`state.json` 的 `guide.selfCompactTool` 暴露实时状态。
+- 最终防线联动：当 `selfCompactTool` 与「最终防线」同时开启、当前路由命中「最终防线生效模型」时，特殊压缩工具描述追加英文提示「When context headroom is low, prioritize completing the handoff first, then try calling this tool to steer the compaction direction.」；最终防线开关或路由/生效模型变化导致描述变化时，下一次对账自动撤销旧注册并按新描述重注册。
+- README 安装说明新增「从插件市场安装」「npm 安装」「从 dsh 自带的插件管理器安装」三种方式，并补充配置表、条件显示、状态上报与测试计数。
+
+### 变更
+
+- 「压缩意图注入」转为正式功能并默认开启：`guidedCompaction` 缺省 / `undefined` / 非 `false` 均视为开启，仅显式 `false` 关闭；关闭时仍保持原行为（摘要零注入、不接管输入框、`guide/begin` 与 `guide/commit` 被拒、子项隐藏）。设置页默认显示总开关及其子项，相关标签与说明移除「实验功能 / 默认关闭」措辞。
+- 设置页新增子开关的中英文标签与说明（包含最终防线联动说明），`lib/config.js` schema 同步；主模型工具定义追加的是英文联动句，中文说明仅供用户知情。
+- `/compact-sp` 命令描述与错误提示移除「实验功能」措辞；`mounted` trace 增加 `selfCompactTool`。
+- 测试 264 项全绿（221 host + 43 client）：翻转默认开启相关断言，新增 `selfCompactTool` schema 默认值、注册/撤销与旧定义执行门控、按路由的最终防线描述联动、描述变化重注册、`state.json` 与设置页交互/词典测试。
+
 ## [0.6.1] - 2026-12-27
 
 ### 新增
