@@ -20,6 +20,7 @@ const TEST_TMP = mkdtempSync(path.join(tmpdir(), 'refuse-compaction-test-'))
 const TRACE_PATH = path.join(TEST_TMP, 'trace.ndjson')
 process.env.DSH_REFUSE_COMPACTION_TRACE = TRACE_PATH
 const { apply, Config, selectOverflowCandidates, checkOverflowFeasibility, patchEngine, inject } = await import('../lib/index.js')
+const { subagentRegistry } = await import('../lib/subagent-registry.js')
 
 const BRIDGE = Symbol.for('dsh.exa-distill.bridge')
 
@@ -51,7 +52,7 @@ function cell(value) {
   return { get: () => value }
 }
 
-function makeConfig({ tier = 'off', spareOverflow = false, overflowTakeover = false, promptBar = true, guidedCompaction = false, guidedKeepRounds = 1, subagentCompactTool = true, tierThrows = false, autoResume = 'off', autoResumeMax = 2, autoResumeMinTail = 8192, outputGuard = 'auto', warmup = false, warmupIdleMs = 3000, warmupAwaitMaxMs = 60000, warmupModels = '*', contextAware = false, contextAwareModels = '*', contextAwareTool = true, contextAwareNote, finalDefense = false, finalDefenseModels = '*', finalDefensePercent = 0, finalDefenseTokens = 0, finalDefenseNote } = {}) {
+function makeConfig({ tier = 'off', spareOverflow = false, overflowTakeover = false, promptBar = true, guidedCompaction = false, guidedKeepRounds = 1, subagentCompactTool = true, selfCompactNeverAutoApprove = false, tierThrows = false, autoResume = 'off', autoResumeMax = 2, autoResumeMinTail = 8192, outputGuard = 'auto', warmup = false, warmupIdleMs = 3000, warmupAwaitMaxMs = 60000, warmupModels = '*', contextAware = false, contextAwareModels = '*', contextAwareTool = true, contextAwareNote, finalDefense = false, finalDefenseModels = '*', finalDefensePercent = 0, finalDefenseTokens = 0, finalDefenseNote } = {}) {
   return {
     tier: tierThrows ? { get() { throw new Error('cell exploded') } } : cell(tier),
     spareOverflow: cell(spareOverflow),
@@ -60,6 +61,7 @@ function makeConfig({ tier = 'off', spareOverflow = false, overflowTakeover = fa
     guidedCompaction: cell(guidedCompaction),
     guidedKeepRounds: cell(guidedKeepRounds),
     subagentCompactTool: cell(subagentCompactTool),
+    selfCompactNeverAutoApprove: cell(selfCompactNeverAutoApprove),
     autoResume: cell(autoResume),
     autoResumeMax: cell(autoResumeMax),
     autoResumeMinTail: cell(autoResumeMinTail),
@@ -170,6 +172,9 @@ function mockHarness({
   guidedCompaction = false,
   guidedKeepRounds = 1,
   subagentCompactTool = true,
+  selfCompactNeverAutoApprove = false,
+  approvalMock,
+  agentOrigin,
   engine,
   engineConfig,
   legacyHost = false,
@@ -247,6 +252,7 @@ function mockHarness({
     get(name) {
       if (name === 'toolResultPruner' && pruner !== undefined) return pruner
       if (name === 'connection' && fence !== undefined) return fence
+      if (name === 'approval' && approvalMock !== undefined) return approvalMock
       // 阈值公式能力探测：0.4.0-alpha.2+ 有 std:timer、没有旧 timer；legacyHost 反过来。
       if (name === 'std:timer') return legacyHost ? undefined : {}
       if (name === 'timer') return legacyHost ? {} : undefined
@@ -311,12 +317,23 @@ function mockHarness({
   }
   const session = {
     id: sid,
-    header: { id: sid },
+    header: { id: sid, ...(agentOrigin === undefined ? {} : { origin: agentOrigin }) },
     // 真实 Session 的日志长度（下一事件 seq）；冷恢复按它倒扫 turn/end。
     seq: nextLogSeq,
     requestHeader: () => ({ config: { provider: 'test-provider', model: 'test-model', ...(maxTokens === undefined ? {} : { maxTokens }) } }),
     // 真实 Session 在请求发出前落盘 request/context（含 contextWindow）；最终防线的同步窗口来源。
     requestContext: () => ({ provider: 'test-provider', model: 'test-model', contextWindow }),
+    // 仅日志 append 记录器：插件侧的审计对（approval/asked + decided）等落这里；
+    // seq 同步推进（与真实 Session 一致），不影响 surface 节点。
+    appends: [],
+    append(type, data) {
+      const entry = { seq: nextLogSeq, type, data }
+      eventLog.set(entry.seq, entry)
+      nextLogSeq += 1
+      session.seq = nextLogSeq
+      session.appends.push(entry)
+      return [entry]
+    },
     surface: { nodes: surfaceNodes, replaceGeneration: 0, contentGeneration: 1 },
     eventAt: (seq) => eventLog.get(seq),
     toolHistory: () => undefined,
@@ -357,7 +374,7 @@ function mockHarness({
       },
     },
   }
-  const config = makeConfig({ tier, spareOverflow, overflowTakeover, promptBar, guidedCompaction, guidedKeepRounds, subagentCompactTool, tierThrows, autoResume, autoResumeMax, autoResumeMinTail, outputGuard, warmup, warmupIdleMs, warmupAwaitMaxMs, warmupModels, contextAware, contextAwareModels, contextAwareTool, contextAwareNote, finalDefense, finalDefenseModels, finalDefensePercent, finalDefenseTokens, finalDefenseNote })
+  const config = makeConfig({ tier, spareOverflow, overflowTakeover, promptBar, guidedCompaction, guidedKeepRounds, subagentCompactTool, selfCompactNeverAutoApprove, tierThrows, autoResume, autoResumeMax, autoResumeMinTail, outputGuard, warmup, warmupIdleMs, warmupAwaitMaxMs, warmupModels, contextAware, contextAwareModels, contextAwareTool, contextAwareNote, finalDefense, finalDefenseModels, finalDefensePercent, finalDefenseTokens, finalDefenseNote })
   apply(ctx, config)
   /** 只追加到原始事件日志（不伪装成 surface 节点），用于模拟磁盘恢复的历史 turn/end 等。 */
   const appendLogEvent = (entry) => {
@@ -4632,3 +4649,261 @@ test('子代理压缩工具开关：关闭总开关或子开关后，已排队�
     assert.equal(h.engine.regionCalls.length, 0, label + '：重新开启后旧意图不复活')
   }
 })
+
+/* -------------------------------------------------------------------------- */
+/* 18. 模型自主申请特殊压缩（request_special_compaction，v0.6.0）                */
+/* -------------------------------------------------------------------------- */
+
+/** 审批服务 mock：忠实模拟 dsh-user-approval 的决策语义。
+ * effective = overrideOf ?? config.policy ?? 'ask'；never → 服务内确定性拒绝（写审计对、不派发 answerer）；
+ * 其余 → 返回预设 outcome。overrideThrows 模拟投影不可用；requestThrows 模拟 request() 抛错。 */
+function makeApprovalMock({ policy = 'ask', overridePolicy, overrideThrows = false, outcome = 'allowed-once', requestThrows } = {}) {
+  const mock = {
+    config: { policy },
+    requests: [],
+    overrideOf(_session) {
+      if (overrideThrows) throw new Error('projection unavailable')
+      return overridePolicy
+    },
+    async request(req) {
+      mock.requests.push(req)
+      if (requestThrows !== undefined) throw requestThrows
+      let effective
+      try {
+        effective = mock.overrideOf(req.agent.session) ?? mock.config.policy ?? 'ask'
+      } catch {
+        effective = mock.config.policy ?? 'ask'
+      }
+      if (effective === 'never') {
+        // 服务内部、answerer 派发之前的确定性拒绝：审计对由服务自写。
+        const id = 'mock-service-ask-id'
+        req.agent.session.append('approval/asked', { id, toolName: req.toolName })
+        req.agent.session.append('approval/decided', { id, outcome: 'rejected' })
+        return 'rejected'
+      }
+      return outcome
+    },
+  }
+  return mock
+}
+
+/** 自主压缩 harness：主会话表面（3 回合）+ 审批 mock；agent/created 触发注册对账。 */
+function selfHarness({ guidedCompaction = true, selfCompactNeverAutoApprove = false, approval, surfaceEvents = childThreeTurnSurface(), engine, tokens = 72000 } = {}) {
+  const h = mockHarness({
+    guidedCompaction,
+    selfCompactNeverAutoApprove,
+    tokens,
+    surfaceEvents,
+    ...(engine === undefined ? {} : { engine }),
+    approvalMock: approval,
+  })
+  h.listeners['agent/created']({ agent: h.agent })
+  return h
+}
+
+function selfToolOf(h) {
+  const record = h.toolRegistrations.find(r => r.def.name === 'request_special_compaction')
+  assert.ok(record, 'agent 作用域未注册 request_special_compaction')
+  return record
+}
+
+test('request_special_compaction：仅「压缩意图注入」开启且 approval 服务在场时注册；子代理会话排除；运行中关闭则撤销', () => {
+  const off = selfHarness({ guidedCompaction: false })
+  assert.equal(off.toolRegistrations.some(r => r.def.name === 'request_special_compaction'), false, '总开关关闭 → 不注册')
+  const on = selfHarness({ approval: makeApprovalMock() })
+  const record = selfToolOf(on)
+  assert.equal(record.def.host, 'independent')
+  assert.deepEqual(record.def.parameters.required, ['intent'], '意图必填')
+  // 运行中关闭：volatile 现读 → 下次对账撤销
+  on.config.guidedCompaction = cell(false)
+  on.listeners['agent/created']({ agent: on.agent })
+  assert.equal(record.disposed, true, '关闭后撤销注册')
+  // 无 approval 服务 → 不注册
+  const none = selfHarness({ approval: undefined })
+  assert.equal(none.toolRegistrations.some(r => r.def.name === 'request_special_compaction'), false, '无 approval 服务 → 不注册')
+  // 子代理会话（会话头 origin 判据）→ 不注册
+  const sub = mockHarness({ guidedCompaction: true, approvalMock: makeApprovalMock(), agentOrigin: 'subagent' })
+  sub.listeners['agent/created']({ agent: sub.agent })
+  assert.equal(sub.toolRegistrations.some(r => r.def.name === 'request_special_compaction'), false, '子代理会话（origin）→ 不注册')
+  // 子代理会话（登记表判据）→ 不注册
+  const main = selfHarness({ approval: makeApprovalMock() })
+  const beforeCount = main.toolRegistrations.length
+  const childSid = main.sid + '-child'
+  const childAgent = {
+    session: { id: childSid, header: { id: childSid } },
+    ctx: { tools: { register() { return () => {} } } },
+  }
+  subagentRegistry.set(childSid, { sessionId: childSid, at: Date.now() })
+  try {
+    main.listeners['agent/created']({ agent: childAgent })
+  } finally {
+    subagentRegistry.delete(childSid)
+  }
+  assert.equal(main.toolRegistrations.length, beforeCount, '登记表命中 → 不注册')
+})
+
+test('selfCompactNeverAutoApprove：schema 默认关闭且为活单元格', () => {
+  const cfg = Config({})
+  assert.equal(typeof cfg.selfCompactNeverAutoApprove.get, 'function', 'selfCompactNeverAutoApprove 是 volatile 活单元格')
+  assert.equal(cfg.selfCompactNeverAutoApprove.get(), false, '默认关闭')
+  assert.equal(cfg.guidedCompaction.get(), false, '总开关仍默认关闭')
+})
+
+test('request_special_compaction：ask 策略 + 默认开关 → 走审批请求；批准后回合内压缩并注入意图', async () => {
+  const approval = makeApprovalMock({ policy: 'ask', outcome: 'allowed-once' })
+  const h = selfHarness({ approval })
+  const tool = selfToolOf(h).def
+  const controller = new AbortController()
+  const value = await tool.execute({ intent: '重点保留接口签名与测试结论' }, {
+    agent: h.agent, callId: 'call-self-1', signal: controller.signal,
+  })
+  assert.equal(value.outcome, 'compacted')
+  assert.equal(approval.requests.length, 1, '审批请求恰好一次')
+  const req = approval.requests[0]
+  assert.equal(req.agent, h.agent)
+  assert.equal(req.toolName, 'request_special_compaction')
+  assert.equal(req.callId, 'call-self-1', 'callId 透传（审批卡可挂到流式工具调用）')
+  assert.match(req.reason, /重点保留接口签名与测试结论/, 'reason 带意图摘录')
+  assert.equal(req.signal, controller.signal)
+  assert.equal(h.engine.regionCalls.length, 1, '回合内压缩一次')
+  assert.deepEqual(h.engine.regionCalls[0], { start: 2, end: 3 }, '保留最近 2 步')
+  const guide = JSON.stringify(h.engine.summarizeCalls.at(-1).input.messages)
+  assert.match(guide, /重点保留接口签名与测试结论/, '意图注入摘要')
+  assert.ok(traceEvents(h.traceStart).some(e => e.ev === 'self-compact' && e.outcome === 'compacted'))
+  assert.ok(traceEvents(h.traceStart).some(e => e.ev === 'self-compact-approval' && e.outcome === 'allowed-once' && e.via === 'service'))
+  assert.equal(h.session.appends.length, 0, '审计由服务自写，插件不写')
+  const sOk = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=1` })
+  assert.equal(sOk.json.guide.intentPending, false, '压缩成功后意图已清理（无残留）')
+  const rendered = tool.output.render({}, value)
+  assert.match(rendered[0].text, /已按你的保留意图完成本会话的特殊压缩/)
+})
+
+test('request_special_compaction：审批未批准（rejected/cancelled/unavailable）→ 原样回报，绝不压缩', async () => {
+  for (const outcome of ['rejected', 'cancelled', 'unavailable']) {
+    const approval = makeApprovalMock({ policy: 'ask', outcome })
+    const h = selfHarness({ approval })
+    const value = await selfToolOf(h).def.execute({ intent: 'x' }, { agent: h.agent, signal: new AbortController().signal })
+    assert.equal(value.outcome, outcome, outcome + ' → 原样回报')
+    assert.equal(h.engine.regionCalls.length, 0, outcome + ' → 不压缩')
+    assert.equal(h.session.appends.length, 0, outcome + ' → 插件不写审计')
+    const sRej = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=1` })
+    assert.equal(sRej.json.guide.intentPending, false, outcome + ' → 拒绝分支从未设置引导意图')
+  }
+  const rejectedHarness = selfHarness({ approval: makeApprovalMock({ outcome: 'rejected' }) })
+  const rendered = selfToolOf(rejectedHarness).def.output.render({}, { outcome: 'rejected' })
+  assert.match(rendered[0].text, /不要立即重试/, 'rejected 文案劝阻重试')
+})
+
+test('request_special_compaction：approval.request 抛错（回合未开等）→ error', async () => {
+  const approval = makeApprovalMock({ policy: 'ask', requestThrows: new Error('outside an open turn') })
+  const h = selfHarness({ approval })
+  const value = await selfToolOf(h).def.execute({ intent: 'x' }, { agent: h.agent, signal: new AbortController().signal })
+  assert.equal(value.outcome, 'error')
+  assert.match(value.error, /outside an open turn/)
+  assert.equal(h.engine.regionCalls.length, 0)
+})
+
+test('request_special_compaction：never 策略 + 开关关（默认）→ 服务确定性拒绝，和目前设计行为对应', async () => {
+  const approval = makeApprovalMock({ overridePolicy: 'never' })
+  const h = selfHarness({ approval })
+  const value = await selfToolOf(h).def.execute({ intent: 'x' }, { agent: h.agent, signal: new AbortController().signal })
+  assert.equal(value.outcome, 'rejected')
+  assert.equal(approval.requests.length, 1, '仍走 approval.request（never 由服务内拒绝，审计服务自写）')
+  assert.equal(h.engine.regionCalls.length, 0, '被拒不压缩')
+})
+
+test('request_special_compaction：never 策略 + 开关开 → 插件旁路自写审计对，直接压缩', async () => {
+  const approval = makeApprovalMock({ overridePolicy: 'never' })
+  const h = selfHarness({ approval, selfCompactNeverAutoApprove: true })
+  const value = await selfToolOf(h).def.execute({ intent: '保留任务 2 的结论' }, {
+    agent: h.agent, callId: 'call-self-2', signal: new AbortController().signal,
+  })
+  assert.equal(approval.requests.length, 0, '不碰审批服务')
+  assert.equal(value.outcome, 'compacted')
+  assert.equal(h.engine.regionCalls.length, 1)
+  const appends = h.session.appends
+  assert.equal(appends.length, 2, '插件自写审计对')
+  assert.equal(appends[0].type, 'approval/asked')
+  assert.equal(appends[0].data.toolName, 'request_special_compaction')
+  assert.equal(appends[0].data.callId, 'call-self-2')
+  assert.match(appends[0].data.reason, /保留任务 2 的结论/)
+  assert.equal(appends[1].type, 'approval/decided')
+  assert.equal(appends[1].data.id, appends[0].data.id, 'asked/decided 同 id 成对')
+  assert.equal(appends[1].data.outcome, 'allowed-once')
+  assert.ok(traceEvents(h.traceStart).some(e => e.ev === 'self-compact-approval' && e.via === 'plugin-bypass'))
+})
+
+test('request_special_compaction：never + 开关开 + 信号已中止 → decided cancelled，不压缩', async () => {
+  const approval = makeApprovalMock({ overridePolicy: 'never' })
+  const h = selfHarness({ approval, selfCompactNeverAutoApprove: true })
+  const controller = new AbortController()
+  controller.abort()
+  const value = await selfToolOf(h).def.execute({ intent: 'x' }, { agent: h.agent, signal: controller.signal })
+  assert.equal(value.outcome, 'cancelled')
+  assert.equal(h.session.appends.length, 2)
+  assert.equal(h.session.appends.at(-1).data.outcome, 'cancelled')
+  assert.equal(h.engine.regionCalls.length, 0)
+})
+
+test('request_special_compaction：never + 开关开 + 审计 append 失败 → error（fail-closed），不压缩', async () => {
+  const approval = makeApprovalMock({ overridePolicy: 'never' })
+  const h = selfHarness({ approval, selfCompactNeverAutoApprove: true })
+  h.session.append = () => { throw new Error('log commit failed') }
+  const value = await selfToolOf(h).def.execute({ intent: 'x' }, { agent: h.agent, signal: new AbortController().signal })
+  assert.equal(value.outcome, 'error')
+  assert.match(value.error, /audit failed/)
+  assert.equal(h.engine.regionCalls.length, 0, '审计不成对绝不放行')
+  assert.ok(traceEvents(h.traceStart).some(e => e.ev === 'self-compact-audit-fail' && e.stage === 'asked'))
+})
+
+test('request_special_compaction：策略读不到 + 开关开 → 不旁路，回落 approval.request（fail-closed）', async () => {
+  const approval = makeApprovalMock({ overrideThrows: true })
+  approval.config = {} // 部署默认也读不到
+  const h = selfHarness({ approval, selfCompactNeverAutoApprove: true })
+  const value = await selfToolOf(h).def.execute({ intent: 'x' }, { agent: h.agent, signal: new AbortController().signal })
+  assert.equal(approval.requests.length, 1, '策略不可读 → 交给服务裁决')
+  assert.equal(h.session.appends.length, 0, '插件不旁路、不写审计')
+  assert.equal(value.outcome, 'compacted', '服务路径批准后照常执行压缩')
+  assert.equal(h.engine.regionCalls.length, 1)
+})
+
+test('request_special_compaction：调用时总开关已关 → error，不审批不压缩', async () => {
+  const approval = makeApprovalMock()
+  const h = selfHarness({ approval })
+  h.config.guidedCompaction = cell(false)
+  const value = await selfToolOf(h).def.execute({ intent: 'x' }, { agent: h.agent, signal: new AbortController().signal })
+  assert.equal(value.outcome, 'error')
+  assert.match(value.error, /未开启/)
+  assert.equal(approval.requests.length, 0)
+  assert.equal(h.engine.regionCalls.length, 0)
+})
+
+test('request_special_compaction：表面太短（区间失败）+ 已批准 → error 带 why，不压缩', async () => {
+  const approval = makeApprovalMock({ outcome: 'allowed-once' })
+  const shortSurface = [
+    { seq: 1, type: 'system/message', data: { turn: 0, message: { role: 'system', content: [{ type: 'text', text: 'sys' }] } } },
+    { seq: 2, type: 'user/message', data: { turn: 1, message: { role: 'user', content: [{ type: 'text', text: 'task 1' }] } } },
+    { seq: 3, type: 'assistant/message', data: { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'done 1' }], source: { provider: 'test-provider', model: 'test-model' } } } },
+  ]
+  const h = selfHarness({ approval, surfaceEvents: shortSurface })
+  const value = await selfToolOf(h).def.execute({ intent: 'x' }, { agent: h.agent, signal: new AbortController().signal })
+  assert.equal(value.outcome, 'error')
+  assert.match(value.error, /no compactable history/, '如实回报区间失败原因')
+  assert.equal(h.engine.regionCalls.length, 0)
+  assert.ok(traceEvents(h.traceStart).some(e => e.ev === 'self-compact-fail' && typeof e.why === 'string'))
+  const sFail = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=1` })
+  assert.equal(sFail.json.guide.intentPending, false, '区间失败后已注入的意图被清理（不污染后续压缩）')
+})
+
+test('state.json：guide.selfCompactNeverAutoApprove 随配置与总开关', async () => {
+  const off = selfHarness({})
+  const s1 = await callRoute(off, '/refuse-compaction/state.json', { query: `sessionId=${off.sid}&turn=1` })
+  assert.equal(s1.json.guide.selfCompactNeverAutoApprove, false, '默认关')
+  const on = selfHarness({ selfCompactNeverAutoApprove: true })
+  const s2 = await callRoute(on, '/refuse-compaction/state.json', { query: `sessionId=${on.sid}&turn=1` })
+  assert.equal(s2.json.guide.selfCompactNeverAutoApprove, true, '开启 → true')
+  const gated = selfHarness({ guidedCompaction: false, selfCompactNeverAutoApprove: true })
+  const s3 = await callRoute(gated, '/refuse-compaction/state.json', { query: `sessionId=${gated.sid}&turn=1` })
+  assert.equal(s3.json.guide.selfCompactNeverAutoApprove, false, '总开关关闭 → false')
+})
+

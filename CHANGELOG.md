@@ -4,6 +4,16 @@
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-27
+
+### 新增
+
+- 模型自主申请特殊压缩（`request_special_compaction`，压缩意图注入的子项，随总开关生效，子代理不提供）：主模型可以对**自己的会话**发起带保留意图的特殊压缩（与 `/compact-sp` 相同的意图注入）。请求先过会话审批：策略为 `ask` 时出审批卡（带 `callId`，卡可挂到流式工具调用上），批准后才执行压缩；策略为 `never` 时默认被审批服务确定性拒绝。新增设置项 `selfCompactNeverAutoApprove`（默认关）：开启后 `never` 策略下的申请直接通过（插件自行写入 `approval/asked` + `approval/decided` 审计对，与审批服务同款事件类型），特殊压缩随即执行；`ask` 策略无论开关如何都走正常审批流程。批准后只压缩较旧历史（本回合最近 2 步原文保留），不放行自动压缩（档位照常治理），绝不向模型抛错。
+- 设置页「压缩意图注入」新增子开关「审批策略为 never 时自动放行模型的特殊压缩申请」（中英双语），与「子代理压缩工具」同一显示条件（总开关开启才可见）；`state.json` 的 `guide.selfCompactNeverAutoApprove` 暴露实时状态。
+- 回合内压缩的区间选择抽取为共享函数 `selectTurnSafeRegion`（surface.js），子代理压缩路径与自主申请路径共用（行为不变，既有测试护航）。
+- 测试 250 项全绿（208 host + 42 client），新增 14 项覆盖注册门控、子代理排除、各审批 outcome、never 策略开关两态、信号取消、审计对成对与 fail-closed、策略不可读回落、区间失败、设置页交互与词典键集。
+- 真机验证：`request_special_compaction` 的三条审批路径——`ask` 出审批卡、批准后压缩；`never` 默认确定性拒绝；`never` + `selfCompactNeverAutoApprove` 开启时插件侧旁路（自写 `approval/asked` + `approval/decided` 审计对）——均在真实会话通过；`tools.execute` 内调 `engine.compactRegion` 的真机时序亦经确认。
+
 ## [0.5.1] - 2026-12-27
 
 ### 修复

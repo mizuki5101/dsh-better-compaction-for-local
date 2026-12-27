@@ -236,7 +236,7 @@ test('Section 默认态：基础字段都在；实验功能与自动恢复默认
     assert.ok(found.ids.has(`refuse-compaction.${key}`), `缺少字段 ${key}`)
   }
   for (const key of [
-    'guidedKeepRoundsLabel', 'subagentCompactToolLabel', 'autoResumeMaxLabel', 'autoResumeMinTailLabel',
+    'guidedKeepRoundsLabel', 'subagentCompactToolLabel', 'selfCompactNeverAutoApproveLabel', 'autoResumeMaxLabel', 'autoResumeMinTailLabel',
     'warmupModelsLabel', 'contextAwareModelsLabel', 'contextAwareToolLabel', 'contextAwareNoteLabel',
     'finalDefenseModelsLabel', 'finalDefensePercentLabel', 'finalDefenseTokensLabel', 'finalDefenseNoteLabel',
   ]) {
@@ -455,6 +455,40 @@ test('Section：压缩意图注入子项「子代理压缩工具」——仅总�
   assert.ok(dicts.zh.subagentCompactToolDesc.includes('compact_subagent'))
   assert.deepEqual(Object.keys(dicts.zh).sort(), Object.keys(dicts.en).sort())
 })
+
+test('Section：压缩意图注入子项「never 策略自动放行特殊压缩申请」——仅总开关开启时可见、默认关、切换写回、词典齐全', () => {
+  // 总开关关闭：子开关隐藏（即使保存值是 true）
+  const gatedOff = sectionWith({ guidedCompaction: false, selfCompactNeverAutoApprove: true })
+  assert.equal(gatedOff.switchFor('selfCompactNeverAutoApproveLabel'), undefined, '总开关关闭 → 子开关不可见')
+  // 总开关开启、字段缺省 → 默认关
+  const on = sectionWith({ guidedCompaction: true })
+  const sw = on.switchFor('selfCompactNeverAutoApproveLabel')
+  assert.ok(sw, '总开关开启后显示「never 策略自动放行」开关（与子代理压缩工具同一显示条件）')
+  assert.equal(sw.node.props['aria-checked'], false, '默认关闭（配置缺省视为 false）')
+  sw.node.props.onClick()
+  assert.deepEqual(on.harness.setCalls.at(-1), ['selfCompactNeverAutoApprove', true], '点击关闭态写回 true')
+  // 已保存 true → 显示开启，点击写回 false
+  const onSaved = sectionWith({ guidedCompaction: true, selfCompactNeverAutoApprove: true })
+  const swOn = onSaved.switchFor('selfCompactNeverAutoApproveLabel')
+  assert.ok(swOn)
+  assert.equal(swOn.node.props['aria-checked'], true, '显式 true → 开启态')
+  swOn.node.props.onClick()
+  assert.deepEqual(onSaved.harness.setCalls.at(-1), ['selfCompactNeverAutoApprove', false], '点击开启态写回 false')
+  // 两个子开关同时可见、互不冲突
+  assert.ok(on.switchFor('subagentCompactToolLabel'), '子代理压缩工具开关同时存在')
+  // 词典：两个语言都有且键集合一致
+  const dicts = on.loaded.exports.MESSAGES
+  for (const locale of ['zh', 'en']) {
+    for (const key of ['selfCompactNeverAutoApproveLabel', 'selfCompactNeverAutoApproveDesc']) {
+      assert.ok(typeof dicts[locale][key] === 'string' && dicts[locale][key].length > 0, locale + ' 词典缺 ' + key)
+    }
+  }
+  assert.ok(dicts.zh.selfCompactNeverAutoApproveLabel.includes('never'))
+  assert.ok(dicts.zh.selfCompactNeverAutoApproveDesc.includes('request_special_compaction'))
+  assert.ok(dicts.en.selfCompactNeverAutoApproveDesc.includes('request_special_compaction'))
+  assert.deepEqual(Object.keys(dicts.zh).sort(), Object.keys(dicts.en).sort())
+})
+
 
 test('Section 加载态 / 不可用态给出提示', () => {
   const { exports } = loadClient()

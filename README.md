@@ -9,9 +9,9 @@ v0.4.0 起还带**压缩意图注入**（实验功能，默认关闭）：开启
 
 ## 最近更新
 
+- **0.6.0**：模型自主申请特殊压缩（`request_special_compaction`，压缩意图注入子项，子代理不提供）：主模型可对自己的会话发起带保留意图的特殊压缩，先过会话审批（`ask` 出审批卡；`never` 默认拒绝，可经新开关 `selfCompactNeverAutoApprove` 配置自动放行，默认关）；批准后只压较旧历史、最近 2 步原样保留，不放行自动压缩。
 - **0.5.1**：修复热重载后旧 `webServer` 路由未注销，导致新的 `state.json` 等路由注册失败、旧实例继续响应的问题；从 0.5.0 升级后重启一次 DSH 即可。
 - **0.5.0**：适配 DSH 0.4.0-rc.1：压缩点改为直接读取当前压缩引擎的生效配置（`thresholdRatio` / `headroomTokens` / `modelPolicies`），不再读取或依赖 `dsh-compaction-policy`；DSH 0.4 的 `max-tokens` 截断恢复按普通档位治理，不再误触发溢出接管。
-- **0.4.20**：整理发布文案与文档——插件介绍改为中英双语一句话，完整版本历史迁入更新日志；这是 0.4.16 之后首次公开发布，包含子代理意图压缩工具、相关时序修复与设置开关。
 
 [查看完整更新日志](https://github.com/mizuki5101/dsh-better-compaction-for-local/blob/main/CHANGELOG.md)
 
@@ -235,6 +235,7 @@ tar -xzf dsh-better-compaction-for-local-0.4.1.tgz \
 | `guidedCompaction` | `false` | **压缩意图注入（实验功能，默认关闭）**：开启后向摘要请求追加内部提示块（用户取舍意图 + 自动最近 N 轮参考），并让「立即压缩」先接管输入框；关闭时由 DSH 原生压缩行为接管——不注入、不接管，点「立即压缩」直接手动压缩（与 `/compact` 同语义） |
 | `guidedKeepRounds` | `1` | 压缩意图注入开启时自动附加的「最近 N 轮参考」：**只从本次真正会被压进摘要的区间里取**最近 N 轮对话原文（默认 1 轮；0 = 不附加自动参考） |
 | `subagentCompactTool` | `true` | 压缩意图注入的子项（v0.4.19）：开放给主模型的「子代理压缩工具」（`compact_subagent`）。仅「压缩意图注入」开启且本开关为开时注册到父 agent 作用域并可用；默认开启，关闭后工具不可用、已排队待执行的意图在下一个 pre-step 丢弃（why=`tool-disabled`）；总开关关闭时同样失效（why=`guided-disabled`） |
+| `selfCompactNeverAutoApprove` | `false` | 压缩意图注入的子项（v0.6.0）：会话审批策略为 `never` 时，模型的特殊压缩申请（`request_special_compaction`）的实际行为——开启时审批直接通过（插件自行写入 `approval/asked` + `approval/decided` 审计对），特殊压缩随即执行；关闭时审批直接拒绝（与审批服务在 `never` 策略下的确定性行为一致）。策略为 `ask` 时无论此开关如何都走正常审批流程。仅在「压缩意图注入」开启时生效 |
 | `revealAhead` | `0.2` | F1 占用仪表提前量：距压缩点不足这个比例时在对话流尾部亮出"百分比（token 数）"环形仪表 + 四档快切；未达阈值不展示 |
 | `autoResume` | `off` | 截断自动恢复：回合以「输出 token 上限」结束时自动代发「继续」。`off` / `continue`（只继续）/ `recover`（先压缩被截断轮之前的历史再继续）。**与四档解耦** |
 | `autoResumeMax` | `2` | 连续自动恢复上限；用户自己发消息即重置计数 |
@@ -252,7 +253,7 @@ tar -xzf dsh-better-compaction-for-local-0.4.1.tgz \
 | `finalDefenseTokens` | `0` | 最终防线的剩余 token 数阈值；0 = 不用此项。与百分比同时填写时取折算后**更小**的阈值（更靠近上下文上限） |
 | `finalDefenseNote` | 见源码 | 最终防线插入的自定义消息模板；占位符 `{remaining}`（当前剩余 token）`{used}` `{window}` `{threshold}`（本次生效阈值）`{percent}`（剩余百分比）`{route}` |
 
-**设置页条件显示（v0.4.1）**：功能关闭时隐藏它的子设置项——`warmup=false` 隐藏 `warmupModels`；`contextAware=false` 隐藏 `contextAwareModels` / `contextAwareTool` / `contextAwareNote`；`finalDefense=false` 隐藏 `finalDefenseModels` / `finalDefensePercent` / `finalDefenseTokens` / `finalDefenseNote`；`autoResume=off` 隐藏 `autoResumeMax` / `autoResumeMinTail`（`continue` 只显示 `autoResumeMax`，`recover` 两个都显示）；`guidedCompaction=false` 隐藏 `guidedKeepRounds` 与 `subagentCompactTool`（v0.4.19）。只影响是否显示，不会清除已保存的值，重新打开后原值还在。
+**设置页条件显示（v0.4.1）**：功能关闭时隐藏它的子设置项——`warmup=false` 隐藏 `warmupModels`；`contextAware=false` 隐藏 `contextAwareModels` / `contextAwareTool` / `contextAwareNote`；`finalDefense=false` 隐藏 `finalDefenseModels` / `finalDefensePercent` / `finalDefenseTokens` / `finalDefenseNote`；`autoResume=off` 隐藏 `autoResumeMax` / `autoResumeMinTail`（`continue` 只显示 `autoResumeMax`，`recover` 两个都显示）；`guidedCompaction=false` 隐藏 `guidedKeepRounds`、`subagentCompactTool`（v0.4.19）与 `selfCompactNeverAutoApprove`（v0.6.0）。只影响是否显示，不会清除已保存的值，重新打开后原值还在。
 
 **F1 占用仪表（v0.2.0）**：上下文距压缩点不足 `revealAhead` 时，对话流最后回合尾部
 出现仪表条——环形进度（复用 ContextMeter 视觉语言）+ `占用%（已用 / 窗口 tokens）+
@@ -348,6 +349,17 @@ provider 明确报「上下文超限」时，DSH 原生溢出恢复会把**整�
 - **后代校验**：目标经宿主 `subagents.resolveName` 按调用者的树解析，再要求它在登记表里且（直接子代理，或与调用者同属一棵活树）。主模型不能对别的会话或自己发起。
 - **边界**：外部后端（ACP / Codex / Claude Code）的子代理没有本地会话，工具对其返回 error。二级子代理（子代理的子代理）由根代理经全名路径管理——子代理自己不装工具。登记表、排队意图与缓存读数都是进程内存，重启即清。已释放子代理的「立即压缩」没有走插件自行 `agents.resume`（会绕过 subagent 管理器的归属与容量）；只通过排队 + 下次唤醒的 pre-step 落地。
 
+### 模型自主申请：request_special_compaction（v0.6.0，意图注入的子项）
+
+主模型可以对**自己的会话**发起一次带保留意图的特殊压缩（与 `/compact-sp` 同类的意图注入，只是由模型自己申请）；子代理不提供（它们的压缩由父代理经 `compact_subagent` 管理）。
+
+- **可见性**：只在「压缩意图注入」开启**且审批服务（dsh-user-approval）在场**时注册，且只注册进主 agent 的作用域（host: `independent`）；子代理会话按会话 origin 与登记表双判据排除（不给它们装这个工具）。没有独立的工具开关——随总开关生效。
+- **审批决策**：申请先过会话审批——策略 `ask` 时出审批卡（带 `callId`，卡可挂到流式工具调用上），批准后才执行压缩；策略 `never` 时审批服务默认确定性拒绝，此时若子开关 `selfCompactNeverAutoApprove` 开启，由插件侧旁路自动放行（插件自行写入 `approval/asked` + `approval/decided` 审计对——与服务同款事件类型，经真实会话日志实证可安全落盘），否则照旧拒绝（现状行为）。策略读不到时不旁路、回落审批请求（fail-closed）；审计写入失败同样 fail-closed 报 error。
+- **参数**：`intent` 必填（保留优先级：什么必须保持完整准确、什么是低优先背景）；审批 reason 里带 ≤160 字符的意图摘录（完整意图进摘要提示，审批卡只放摘录）。
+- **执行**：批准后回合内压缩（`engine.compactRegion`），与子代理路径共享 `selectTurnSafeRegion`——只压较旧历史，最近 2 步原文保留；意图经 guideIntent 包装注入摘要请求（`from: 'self-compact-tool'`）；成功后记录 `resumeJustCompactedTurn` / `compacted` 事件并安排预热。**不放行自动压缩**（档位治理照常；本工具只管「模型自己申请的特殊压缩」）。
+- **outcome 如实回报**：`compacted` / `empty`（无可压历史）/ `rejected` / `cancelled` / `unavailable` / `error`（区间失败、审计失败、审批调用异常等），绝不向调用方抛错。
+- **边界**：在 `tools.execute` 内调 `compactRegion` 是结构上安全的新路径（既有调用都在 pre-step）；单元测试覆盖 mock 行为。真机验证已完成（2026-12-27）：`ask` 审批卡、`never` 默认拒绝、`never` + 开关开旁路三条审批路径均在真实会话通过，`tools.execute` 内调 `compactRegion` 的真机时序亦确认。
+
 ## 与 dsh-compaction-policy 的关系（致谢）
 
 - v0.5.0 起本插件与 [zyd232/dsh-compaction-policy](https://github.com/zyd232/dsh-compaction-policy)
@@ -360,7 +372,7 @@ provider 明确报「上下文超限」时，DSH 原生溢出恢复会把**整�
 
 ## 兼容性
 
-- `dsh.verifiedWith: 0.4.0-rc.1`——v0.5.1 在 DSH 0.4.0-rc.1 的安装源码与自动化测试上核实，通过 236 项自动化测试（195 host + 41 client）。压缩点按宿主当前公式与活引擎配置计算；0.4.0-alpha.1 及以前使用旧公式与旧默认（由 `timer` / `std:timer` 服务键特征自动区分）。
+- `dsh.verifiedWith: 0.4.0-rc.1`——v0.6.0 在 DSH 0.4.0-rc.1 的安装源码与自动化测试上核实，通过 250 项自动化测试（208 host + 42 client）。压缩点按宿主当前公式与活引擎配置计算；0.4.0-alpha.1 及以前使用旧公式与旧默认（由 `timer` / `std:timer` 服务键特征自动区分）。
 - 本版没有在真实模型会话上端到端实跑；具体以对应版本的变更记录为准。dsh 升级后若内部接缝变化（引擎方法改名等），插件 feature-detect **自禁用**（不抛错、不影响 dsh 运行），追踪文件出现 `mount-fail` 事件说明原因。
 - 排查入口：`~/.dsh/refuse-compaction-trace.ndjson`（`mounted` / `mount-fail` / `engine-policy` / `truncation-recovery` 事件）。
 
@@ -429,7 +441,7 @@ provider 明确报「上下文超限」时，DSH 原生溢出恢复会把**整�
 
 ```bash
 npm install --no-save @deepseek-ai/schemastery@^3.18.2   # optional peer；lib 顶层 import 了它，测试挂载路径需要能解析（CI 同款）
-npm test                                                 # 236 条：195 host + 41 client
+npm test                                                 # 250 条：208 host + 42 client
 node scripts/render-demo.mjs                             # 生成 demo.html——双击可看全部 UI 状态与真实动画
 ```
 
