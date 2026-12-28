@@ -4,6 +4,38 @@
 
 ## [Unreleased]
 
+## [0.6.4] - 2026-12-28
+
+### 新增
+
+- 设置页重构为「快速配置 / 自定义配置」两页（顶部按钮切换，纯客户端，默认快速）：快速页最上方为全局子代理豁免开关（不在折叠卡片内、自定义页不可见）+ 提醒句「模型名没有命中任何配置时将跟随全局配置」+ 多配置编辑器（12 个覆盖字段：tier/spareOverflow/overflowTakeover/promptBar/guidedCompaction/subagentCompactTool/selfCompactNeverAutoApprove/selfCompactTool/autoResume/warmup/contextAware/finalDefense；不含「最近 N 轮参考」；命名配置上限 4 个，满上限禁用新增并提示）。
+- 自定义页顶部不折叠的「当前修改的配置」选择器（默认全局配置；快速页保存过的配置名可选；与快速页双向同步）；其余功能按九块折叠（perm-gate DrawerGroup 模式：头部实时摘要、body 仅展开渲染）；选中命名配置时各项直接显示当前生效值，修改即写为该配置覆盖，逐项提供「重置回跟随全局」清除覆盖。
+
+### 变更
+
+- profiles 可覆盖键由 9 个扩展为 24 个（除 profiles 自身、subagentExempt 与三个 Models 字段外的全部 volatile 键；扁平元素结构，未填=跟随全局）；autoResumeMax/autoResumeMinTail 可按配置覆盖但不进快速编辑器。
+- warmup/contextAware/finalDefense 的模型门控（modelAllowedFor）移除，改会话有效语义：命名配置开=命中该配置路由生效、配置关压过全局开、未命中=全局开关（开=全部模型）；autoResume 模式、revealAhead、outputGuard 同改会话有效。
+- 三个「生效模型」字段（warmupModels/contextAwareModels/finalDefenseModels）废弃：UI 隐藏、门控不读、schema 保留占位（词典键保留）。
+- state.json per-session 改会话有效值（resume.mode/resume.max、contextAware.enabled/tool、finalDefense.enabled/percent/tokens/threshold、outputGuard，新增 revealAhead 可选键）；顶层键不变。
+- 配置冲突会话：压缩控制族仍停用回退原生；三功能回退全局开关。
+- 占用仪表（RefuseGauge）revealAhead 优先取 state.revealAhead（会话生效/命名配置覆盖），缺失回落表单快照。
+- `spareOverflow` 更名「溢出兜底放行」并改默认**开启**（原关闭）：禁止档下原生溢出恢复被拦截会导致上下文超限时对话彻底不可用，故默认放行；描述同步更新（开关关时原生恢复与接管均被拦、开启后溢出走原生恢复或接管）。
+- `overflowTakeover` 描述补充「该功能仅为了防止上下文过短时原生溢出恢复失效而导致的对话不可用；开启会改变压缩语义，其压缩行为不再等于 DSH 原生」（默认原本即关闭，未变）。
+- 测试 282 → 295 全绿（241 host + 54 client）。
+## [0.6.3] - 2026-12-28
+
+### 新增
+
+- 子代理豁免开关（`subagentExempt`，默认开启）：开启时子代理会话的引擎自动压缩完全交给 DSH 原生——不做档位拦截/询问、不做溢出接管、摘要不做压缩意图注入；父侧 `compact_subagent` 工具与意图、子代理读数上报、上下文感知、最终防线、截断自动恢复均不受影响。关闭后子代理会话与主会话一样受档位治理，并在每次子代理运行开始（`subagent/start`）按自身路由参与多配置匹配。`state.json` 顶层暴露 `subagentExempt`。
+- 多配置（`profiles`，volatile 数组 + 设置页自定义编辑器）：每条配置含名称、路由令牌（逗号/空格分隔的精确 `provider/model`，大小写不敏感整串相等，不支持子串与 `*`；留空=该配置永不命中）与压缩控制族覆盖（`tier`/`spareOverflow`/`overflowTakeover`/`promptBar`/`guidedCompaction` 及四子项 `guidedKeepRounds`/`subagentCompactTool`/`selfCompactNeverAutoApprove`/`selfCompactTool`；未填=跟随全局）。命中单条→该会话单独生效；无命中→回退全局配置；同一路由命中多条→冲突，该会话压缩控制全部停用并回退 DSH 原生（trace `profile-conflict`、`state.json` `profileConflict`、设置页警示横幅，不阻断保存）。主会话在创建/首个 pre-step/插件挂载时解析，子代理仅在豁免关闭时于 `subagent/start` 解析；会话内不重解析，配置改动只影响新对话/重载。`state.json` 顶层暴露 normalized `profiles`，per-session 暴露 `profile`/`profileConflict`。
+
+### 变更
+
+- 「压缩意图注入」（`guidedCompaction`）默认值改回**关闭**：仅显式 `true` 开启（缺省/`undefined`/`false` 均视为关）；schema 与设置页声明「开启会改变压缩语义：摘要请求会附加保留意图与最近 N 轮参考块，摘要与压缩行为不再等于 DSH 原生」，移除「默认开启」措辞；设置页总开关与四子项可见条件由 `!== false` 改为 `=== true`。
+- 压缩控制族（`tier`/`spareOverflow`/`overflowTakeover`/`promptBar`/`guidedCompaction` 及四子项）的读取在命中配置时改为「会话有效配置」（profile 覆盖优先，否则全局）：涉及 `engine.js` 决策与摘要注入、`prompts.js` 参考轮数、`state.js` 档位族、`index.js` peekTier 与 `/compact-sp`、`self-compaction.js` 工具门控、`context-awareness.js` 仪表读数、`http.js` state.json 与 guide 路由。`outputGuard`/`warmup`/`contextAware`/`finalDefense`/`autoResume` 保持全局。全局改档清覆盖时保留多配置快照（会话内不重解析）。
+- 新增 trace 事件 `profile-resolved`（命中）、`profile-conflict`（冲突）、`subagent-exempt`（豁免开时子代理跳过解析）；`mounted` trace 增加 `subagentExempt`/`profiles`。
+- 测试 282 项全绿（235 host + 47 client，基线 264 = 221 + 43）：翻转 `guidedCompaction` 默认关与子项可见性断言，新增 `subagentExempt` 两态、`parseProfiles`/`matchProfiles` 精确匹配、命中/无命中/冲突、解析时机、父侧工具与读数不受豁免影响、state.json、工具门控、上下文感知、引擎溢出覆盖等用例。
+
 ## [0.6.2] - 2026-12-27
 
 ### 新增

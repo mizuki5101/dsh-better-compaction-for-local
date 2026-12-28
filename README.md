@@ -3,12 +3,15 @@
 **拒绝压缩**：拦截 dsh **自动**触发的上下文压缩，手动 `/compact` 结构性不受影响。
 四个档位 + 与 dsh-exa-distill（同一作者的另一个 dsh 插件：检索结果的精简落盘；
 未安装时联动静默不生效，两插件各自完整可用）的"精简结果替换前不压缩"联动。
-v0.4.0 起还带**压缩意图注入**（0.6.2 起正式功能，默认开启）：开启后每次压缩自动附上本次被压缩区间里
-最近 1 轮对话原文，并在点「立即压缩」后接管输入框，让你写下取舍意图并作为额外压缩提示词追加；
-关闭时由 DSH 原生压缩行为接管（摘要零注入、「立即压缩」直接手动压缩，不接管输入框）。
+v0.4.0 起还带**压缩意图注入**（0.6.2 起正式功能，**0.6.3 起默认关闭**）：开启后每次压缩自动附上本次被压缩区间里
+最近 1 轮对话原文，并在点「立即压缩」后接管输入框，让你写下取舍意图并作为额外压缩提示词追加。**开启会改变压缩语义**：
+摘要请求会附加保留意图与最近 N 轮参考块，摘要与压缩行为不再等于 DSH 原生；关闭时由 DSH 原生压缩行为接管（摘要零注入、「立即压缩」直接手动压缩，不接管输入框）。
+0.6.3 起另带**子代理豁免**（`subagentExempt`，默认开启：子代理的引擎自动压缩完全交给 DSH 原生）与**多配置**（`profiles`：按精确 `provider/model` 路由把压缩控制族覆盖到单个会话，无命中回退全局、同路由多命中冲突回退原生）。
 
 ## 最近更新
 
+- **0.6.4**：设置页重构为「快速配置 / 自定义配置」两页：快速页最上方为全局子代理豁免开关 + 提醒句 + 多配置编辑器（12 个覆盖字段、命名配置上限 4）；自定义页顶部「当前修改的配置」选择器（默认全局、与快速页双向同步）+ 九块折叠（头部实时摘要、展开才渲染），选中配置直接显示生效值并逐项「重置回跟随全局」；三个「生效模型」字段隐藏且门控不读（deprecated）；warmup/contextAware/finalDefense/autoResume/revealAhead/outputGuard 改会话有效语义（命名配置开=命中路由生效、配置关压过全局开、全局开=全部模型）；profiles 可覆盖键扩展为 24。测试 295 全绿（241 host + 54 client）。
+- **0.6.3**：压缩意图注入（`guidedCompaction`）默认值改回**关闭**（仅显式 `true` 开启；schema 与设置页声明「开启会改变压缩语义」）；新增**子代理豁免**开关（`subagentExempt`，默认开：子代理引擎自动压缩完全交给 DSH 原生，父侧工具/读数上报/上下文感知/最终防线不受影响）；新增**多配置**（`profiles`，volatile 数组 + 设置页自定义编辑器）：按精确 `provider/model` 路由覆盖压缩控制族（单命中单独生效、无命中回退全局、同路由多命中冲突→该会话压缩控制全部停用回退原生，设置页警示横幅不阻断保存）。测试 282 项全绿（235 host + 47 client）。
 - **0.6.2**：压缩意图注入转为正式功能并**默认开启**（仅显式 `guidedCompaction: false` 关闭）；新增子开关 `selfCompactTool`（默认开）控制模型可见的 `request_special_compaction`，最终防线开启且命中当前路由时，工具描述会额外提示先完成交接、收尾再申请特殊压缩；README 增加插件市场 / npm / 内置插件管理器三种安装方式。
 - **0.6.1**：修正特殊压缩的失败反馈——中止/失败后下一个模型 step 会收到一次性提示（原因、阶段、耗时、compactionId、溢出接管是否已武装及门槛），`request_special_compaction` 返回结构化 `aborted`/`busy` 结果，`context_headroom` 增加压缩状态；高占用失败会为下一次压力检查武装更宽的预接管余量，进行中的特殊压缩会阻止重复申请与并发压缩。
 - **0.6.0**：模型自主申请特殊压缩（`request_special_compaction`，压缩意图注入子项，子代理不提供）：主模型可对自己的会话发起带保留意图的特殊压缩，先过会话审批（`ask` 出审批卡；`never` 默认拒绝，可经新开关 `selfCompactNeverAutoApprove` 配置自动放行，默认关）；批准后只压较旧历史、最近 2 步原样保留，不放行自动压缩。
@@ -195,14 +198,14 @@ if budget < 1024      → 放弃（写不出东西），交给溢出恢复
 本包已发布到 npm：`dsh-better-compaction-for-local`。由 DSH 内置插件管理器从 npm 拉取并写入 profile：
 
 1. 打开 **Plugins → Installed → Add plugin**。
-2. 填 npm 包名 `dsh-better-compaction-for-local`（可写 `dsh-better-compaction-for-local@0.6.2` 固定版本，或在安装对话框选择对应 registry）。
+2. 填 npm 包名 `dsh-better-compaction-for-local`（可写 `dsh-better-compaction-for-local@0.6.3` 固定版本，或在安装对话框选择对应 registry）。
 3. 按提示确认安装并启用。
 
 > 不要直接在 `~/.dsh/profiles/...` 里运行 `npm install` 或 `pnpm add`；那会绕过插件管理器、重建整棵 profile 依赖树。
 
 ### 从 dsh 自带的插件管理器安装（本地目录 / tgz）
 
-1. 从 [GitHub Releases](https://github.com/mizuki5101/dsh-better-compaction-for-local/releases) 下载 `dsh-better-compaction-for-local-0.6.2.tgz`，或自行 `pnpm pack`；也可以直接指向本地克隆的源码目录。
+1. 从 [GitHub Releases](https://github.com/mizuki5101/dsh-better-compaction-for-local/releases) 下载 `dsh-better-compaction-for-local-0.6.3.tgz`，或自行 `pnpm pack`；也可以直接指向本地克隆的源码目录。
 2. 打开 **Plugins → Installed → Add plugin**，填写 tgz 或源码目录的绝对路径。
 3. 按提示安装并启用。目录安装是 link 开发模式（改源码后可热重载）；tgz 是固定版本的 `file:` 安装。
 
@@ -211,12 +214,12 @@ if budget < 1024      → 放弃（写不出东西），交给溢出恢复
 dsh 桌面 profile 的插件加载是"**三件套 + bundle patch**"，缺一不可：
 `node_modules` 包内容、profile `package.json` 的依赖行、`dsh.profile.bundles` 数组。
 
-以 0.6.2 为例（Release 页可下载 `dsh-better-compaction-for-local-0.6.2.tgz`，或自行 `pnpm pack`）：
+以 0.6.3 为例（Release 页可下载 `dsh-better-compaction-for-local-0.6.3.tgz`，或自行 `pnpm pack`）：
 
 ```bash
 # ① 包内容解压到 profile 的 node_modules
 mkdir -p ~/.dsh/profiles/desktop/node_modules/dsh-better-compaction-for-local
-tar -xzf dsh-better-compaction-for-local-0.6.2.tgz \
+tar -xzf dsh-better-compaction-for-local-0.6.3.tgz \
   -C ~/.dsh/profiles/desktop/node_modules/dsh-better-compaction-for-local --strip-components=1
 ```
 
@@ -225,7 +228,7 @@ tar -xzf dsh-better-compaction-for-local-0.6.2.tgz \
 
 ```json
 "dependencies": {
-"dsh-better-compaction-for-local": "file:dsh-better-compaction-for-local-0.6.2.tgz"
+"dsh-better-compaction-for-local": "file:dsh-better-compaction-for-local-0.6.3.tgz"
 }
 ```
 
@@ -258,14 +261,16 @@ tar -xzf dsh-better-compaction-for-local-0.6.2.tgz \
 | 字段 | 默认 | 说明 |
 | --- | --- | --- |
 | `tier` | `off` | 档位：`off` / `temporary` / `manual` / `forbid`（volatile，改档即生效并清会话覆盖） |
-| `spareOverflow` | `false` | true =「禁止」档也放行真实溢出恢复（provider 已确认超限时的兜底压缩）；不影响 DSH 0.4 的 `max-tokens` 截断恢复 |
-| `overflowTakeover` | `false` | 溢出接管（实验，默认关闭）：真实溢出恢复触发时保留最近几轮对话原文、只压缩它们之前的旧历史（而非全量压缩）；不可行时自动回落原生压缩。DSH 0.4 的 `max-tokens` 截断恢复不会触发接管。详见下文「溢出接管」小节 |
+| `spareOverflow` | `true` | **溢出兜底放行（v0.6.4 起默认开启）**：禁止档下该开关关闭时，DSH 原生溢出恢复与溢出接管均会被拦截，上下文超限后对话只能靠手动 /compact 挽回；推荐开启（开启后禁止档的溢出走原生恢复，溢出接管开启时则走接管）。不影响 DSH 0.4 的 `max-tokens` 截断恢复 |
+| `overflowTakeover` | `false` | 溢出接管（实验，默认关闭）：真实溢出恢复触发时保留最近几轮对话原文、只压缩它们之前的旧历史（而非全量压缩）；不可行时自动回落原生压缩。该功能仅为了防止上下文过短时原生溢出恢复失效而导致的对话不可用；开启会改变压缩语义，其压缩行为不再等于 DSH 原生。DSH 0.4 的 `max-tokens` 截断恢复不会触发接管。详见下文「溢出接管」小节 |
 | `promptBar` | `true` | 对话内提示条：拦截发生时在该回合尾部显示档位/原因/占用率；manual 档带 [本回合放行][立即压缩] 按钮 |
-| `guidedCompaction` | `true` | **压缩意图注入（默认开启；仅显式 `false` 关闭）**：开启后向摘要请求追加内部提示块（用户取舍意图 + 自动最近 N 轮参考），并让「立即压缩」先接管输入框；关闭时由 DSH 原生压缩行为接管——不注入、不接管，点「立即压缩」直接手动压缩（与 `/compact` 同语义）。配置缺省 / `undefined` / 非 `false` 均视为开启（0.6.2） |
+| `subagentExempt` | `true` | **子代理豁免（v0.6.3，默认开启）**：开启时子代理会话的引擎自动压缩完全交给 DSH 原生——不做档位拦截/询问、不做溢出接管、摘要不做压缩意图注入；父侧 `compact_subagent` 工具与意图、子代理读数上报、上下文感知、最终防线、截断自动恢复均不受影响。关闭后子代理会话与主会话一样受档位治理，并在每次子代理运行开始（`subagent/start`）按自身路由参与多配置匹配 |
+| `guidedCompaction` | `false` | **压缩意图注入（0.6.3 起默认关闭；仅显式 `true` 开启）**：开启后向摘要请求追加内部提示块（用户取舍意图 + 自动最近 N 轮参考），并让「立即压缩」先接管输入框。**开启会改变压缩语义**：摘要请求会附加保留意图与最近 N 轮参考块，摘要与压缩行为不再等于 DSH 原生；关闭时由 DSH 原生压缩行为接管——不注入、不接管，点「立即压缩」直接手动压缩（与 `/compact` 同语义）。缺省 / `undefined` / `false` 均视为关闭 |
 | `guidedKeepRounds` | `1` | 压缩意图注入开启时自动附加的「最近 N 轮参考」：**只从本次真正会被压进摘要的区间里取**最近 N 轮对话原文（默认 1 轮；0 = 不附加自动参考） |
 | `subagentCompactTool` | `true` | 压缩意图注入的子项（v0.4.19）：开放给主模型的「子代理压缩工具」（`compact_subagent`）。仅「压缩意图注入」开启且本开关为开时注册到父 agent 作用域并可用；默认开启，关闭后工具不可用、已排队待执行的意图在下一个 pre-step 丢弃（why=`tool-disabled`）；总开关关闭时同样失效（why=`guided-disabled`） |
 | `selfCompactNeverAutoApprove` | `false` | 压缩意图注入的子项（v0.6.0）：会话审批策略为 `never` 时，模型的特殊压缩申请（`request_special_compaction`）的实际行为——开启时审批直接通过（插件自行写入 `approval/asked` + `approval/decided` 审计对），特殊压缩随即执行；关闭时审批直接拒绝（与审批服务在 `never` 策略下的确定性行为一致）。策略为 `ask` 时无论此开关如何都走正常审批流程。仅在「压缩意图注入」开启时生效 |
 | `selfCompactTool` | `true` | 压缩意图注入的子项（v0.6.2）：模型自主申请特殊压缩工具（`request_special_compaction`）。仅总开关开启、本开关为开且审批服务在场时注册到主 agent 作用域；默认开启（仅字面 `false` 关闭），关闭后工具不可用、已持有旧定义的调用返回「已关闭」。当本开关与「最终防线」一同开启且当前路由命中「最终防线生效模型」时，工具描述追加英文句「When context headroom is low, prioritize completing the handoff first, then try calling this tool to steer the compaction direction.」 |
+| `profiles` | `[]` | **多配置（v0.6.3，volatile 数组 + 设置页自定义编辑器）**：每条配置含名称、路由令牌（逗号/空格分隔的精确 `provider/model`，大小写不敏感整串相等，不支持子串与 `*`；留空=永不命中）与压缩控制族覆盖（`tier`/`spareOverflow`/`overflowTakeover`/`promptBar`/`guidedCompaction` 及四子项；未填=跟随全局）。命中单条→该会话单独生效；无命中→回退全局；同一路由命中多条→冲突，该会话压缩控制全部停用并回退 DSH 原生（设置页警示横幅，不阻断保存）。主会话在创建/首个 pre-step/插件挂载时解析，子代理仅在豁免关闭时于 `subagent/start` 解析；会话内不重解析，配置改动只影响新对话/重载 |
 | `revealAhead` | `0.2` | F1 占用仪表提前量：距压缩点不足这个比例时在对话流尾部亮出"百分比（token 数）"环形仪表 + 四档快切；未达阈值不展示 |
 | `autoResume` | `off` | 截断自动恢复：回合以「输出 token 上限」结束时自动代发「继续」。`off` / `continue`（只继续）/ `recover`（先压缩被截断轮之前的历史再继续）。**与四档解耦** |
 | `autoResumeMax` | `2` | 连续自动恢复上限；用户自己发消息即重置计数 |
@@ -336,11 +341,11 @@ provider 明确报「上下文超限」时，DSH 原生溢出恢复会把**整�
 - **异常安全**：评估 / 测量 / 投递失败只落 `final-defense-error` trace，不影响主流程；`steer` 失败不置 fired，之后可重试。最终防线提醒不算用户插话：不重置自动恢复计数，也不取消待触发的预热。
 - **状态上报**：`state.json` 的 `finalDefense` 字段包含 `enabled` / `models` / `percent` / `tokens` / `threshold` / `fired` / `pending`。
 
-### 压缩意图注入（正式功能；v0.3.2–v0.3.4 名为「可引导压缩」，v0.6.2 起默认开启）
+### 压缩意图注入（正式功能；v0.3.2–v0.3.4 名为「可引导压缩」；v0.6.2 起默认开启，0.6.3 起默认关闭）
 
-压缩前给摘要器一份「重要性优先级」，把意外丢失变成有意取舍。整套能力由 `guidedCompaction` 门控，**默认开启**（仅显式 `false` 关闭；配置缺省 / `undefined` 也视为开启）：
+压缩前给摘要器一份「重要性优先级」，把意外丢失变成有意取舍。整套能力由 `guidedCompaction` 门控，**默认关闭**（仅显式 `true` 开启；配置缺省 / `undefined` / `false` 均视为关闭；**开启会改变压缩语义**——摘要请求会附加保留意图与最近 N 轮参考块，摘要与压缩行为不再等于 DSH 原生）：
 
-- **总开关（v0.6.2 转正）**：`guidedCompaction` 默认 `true`。**显式关闭时功能面回到 v0.3.1**：摘要请求零注入（`buildGuideBlock` 不产生任何内容，`guide-summary-inject` 不记录）；`guide/begin` / `guide/commit` 被拒（`{ ok:false, disabled:true }`）且不压缩；`state.json.guide.enabled = false`，残留的引导态 / 待消费意图被清掉；`RefusePromptBar` 的「立即压缩」直接 `POST compact-now` → `engine.compactNow`（与 `/compact` 同一手动压缩入口），不发布 pending interaction、不接管输入框；设置页关掉总开关时子项全部隐藏（`guidedKeepRounds`、`subagentCompactTool`（v0.4.19）、`selfCompactNeverAutoApprove`（v0.6.0）、`selfCompactTool`（v0.6.2））。四档拦截、提示条、自动恢复、预热、上下文感知、最终防线等 v0.3.1 已有功能不受影响。开启后恢复以下全部行为。
+- **总开关（v0.6.2 转正，0.6.3 起默认关闭）**：`guidedCompaction` 默认 `false`，仅显式 `true` 开启（**开启会改变压缩语义**）。**关闭时功能面回到 v0.3.1**：摘要请求零注入（`buildGuideBlock` 不产生任何内容，`guide-summary-inject` 不记录）；`guide/begin` / `guide/commit` 被拒（`{ ok:false, disabled:true }`）且不压缩；`state.json.guide.enabled = false`，残留的引导态 / 待消费意图被清掉；`RefusePromptBar` 的「立即压缩」直接 `POST compact-now` → `engine.compactNow`（与 `/compact` 同一手动压缩入口），不发布 pending interaction、不接管输入框；设置页关掉总开关时子项全部隐藏（`guidedKeepRounds`、`subagentCompactTool`（v0.4.19）、`selfCompactNeverAutoApprove`（v0.6.0）、`selfCompactTool`（v0.6.2））。四档拦截、提示条、自动恢复、预热、上下文感知、最终防线等 v0.3.1 已有功能不受影响。开启后恢复以下全部行为。
 - **模型自主申请特殊压缩工具开关（v0.6.2）**：`selfCompactTool` 默认 `true`，仅 `guidedCompaction` 开启时生效，控制主模型是否能看到并调用 `request_special_compaction`。关闭后下一次对账撤销工具，已持有旧定义的调用也返回「已关闭」（详见下文该工具章节）。
 - **最近 N 轮参考只取被压区间（v0.4.0 修正）**：自动参考不再读 `session.surface`（那里含 DSH 原样保留的尾巴，重复引用过尾部），而是读本次摘要请求的 `input.messages`——即 system + 本次被 shadow 区间派生的消息。按角色边界分轮：一条真实用户消息（`role=user` 且 `source.kind` 为 `user` 或缺省）开始一回合，到输入末尾或下一条真实用户消息为止；真实 `user/message` 事件没有 `data.turn`，旧实现按 turn 分组会丢掉用户消息，现在不会。只取用户文字、助手文字与工具调用名；跳过 reasoning、工具结果正文，以及 runtime-context / skill-catalog / time-context / compact-checkpoint / agent-instructions 等宿主注入；总长仍上限 8000 字符（保留尾部并标注省略）。被压区间里没有真实用户消息时就不附加自动参考（不凭空猜）。`guidedKeepRounds: 0` 关闭自动参考。
 - **自动策略（开关开启时，默认保留最近 1 轮）**：所有走引擎摘要的压缩（自动压力 / 模型切换 / 溢出恢复 / 手动 `compactNow` / 自动恢复的旁路摘要）都在原摘要请求的默认压缩指令之前追加一条只读优先级提示块（内容即上一条的「本次被压区间最近 N 轮参考」，用户意图另见下一条）；要求摘要器保留其中的事实、决定、用户纠正、路径、命令、错误串、标识符、数值与下一步。`guidedKeepRounds: 0` 关闭自动参考。
@@ -472,19 +477,19 @@ provider 明确报「上下文超限」时，DSH 原生溢出恢复会把**整�
 真机验证路径：
 
 1. **显式关闭**：设置里把「压缩意图注入」关闭、档位切"手动拒绝" → 聊到压缩阈值附近 → 看到提示条 → 点[立即压缩] → 应**直接压缩**（与 `/compact` 同语义），输入框不被接管、提示条不进入引导文案 → trace 里只有 `compact-now`，没有 `guide-*` / `guide-summary-inject`，`mounted` 的 `guidedCompaction=false`。
-2. **默认开启**：配置缺省（不写 `guidedCompaction`）或打开开关 → 设置页直接显示「自动最近 N 轮参考」（默认 1）与各子开关（含「模型自主申请特殊压缩工具」，默认开）；点[立即压缩] → 提示条变成引导文案（只剩[取消]）、输入框被接管 → 输入保留意图按发送键（或[取消]恢复原样）→ trace 里出现 guide-begin / guide-commit / guide-summary-inject（rounds 来自本次被压区间）；忙碌时自动转"已批准：下一个压缩检查点"。
+2. **显式开启**：显式打开开关（`guidedCompaction: true`；0.6.3 起缺省 = 关闭、子项不显示）→ 设置页直接显示「自动最近 N 轮参考」（默认 1）与各子开关（含「模型自主申请特殊压缩工具」，默认开）；点[立即压缩] → 提示条变成引导文案（只剩[取消]）、输入框被接管 → 输入保留意图按发送键（或[取消]恢复原样）→ trace 里出现 guide-begin / guide-commit / guide-summary-inject（rounds 来自本次被压区间）；忙碌时自动转"已批准：下一个压缩检查点"。
 
 3. **`/compact-sp`（v0.4.11；v0.4.16 修冷恢复与可展开）**：压缩意图注入开启时，在有历史的会话（包括重启后尚未发新消息的空闲旧会话）发 `/compact-sp 重点保留调试结论` → 命令回执之后出现原生压缩结果行，显示替换条数与 token，点击可展开摘要；trace 有 `compact-sp` + `guide-summary-inject`（intentChars>0）。发不带参数的 `/compact-sp` → ≤3s 内输入框被接管（出现引导占位文案），trace 有 `turn-recovered`（冷恢复时）→ 输入意图按 Enter 带注入压缩；composer 内「取消」放弃（提示条引导相位的取消同样可用）。真正的新会话仍提示尚无已完成回合；压缩意图注入关闭 → `/compact-sp` 返回「未开启」错误。
 
 4. **`compact_subagent`（v0.4.17；v0.4.18 按真机时序修正）**：开启「压缩意图注入」后，带子代理的会话里主模型多一个工具。真机路径：开一个会连续接任务的子代理（同一个子代理 `send_message` 多次），让它跑到上下文过压缩点 → 子代理的自动压缩照常被档位拦截（trace 里子会话 id 有 `compaction-blocked`）→ 子代理每返回一轮：`agent/turn-stopping` 时 trace `subagent-reading`（used/window/occupancy/remaining）；随后 `subagent-settled` 带同样读数（`readingSource: cached`）与 `subagent-usage-notice`（父收到 `inject` 读数）→ 主模型调 `compact_subagent({ agent: "<子代理名>", intent: "…" })`：通常此时子代理已释放，工具返回 `reason=released`、trace `subagent-compact` outcome=queued why=released → 主模型再用 `send_message` 给它派新任务：该子会话的首个 pre-step 出现 `subagent-compact` outcome=compacted via=compactRegion + `guide-summary-inject` intentChars>0，新任务在压缩后才进入模型。若工具恰在子代理**回合中**调用（如最终防线唤醒后立刻调用）：返回 `reason=running` → 它下一个 pre-step 就出现 outcome=compacted via=compactRegion。若调用时子代理仍常驻且空闲：立即 outcome=compacted via=compactNow、`guide-summary-inject`。三种路径都**不写** `allowOnceTurn`（无 `allow-once`）；子代理之后的自动压缩仍被档位拦截。开启「最终防线」后让子代理顶到阈值 → trace `subagent-defense-notice` delivered=true，父代理被 `steer` 唤醒并收到提示。**设置页开关（v0.4.19）**：设置 →「拒绝压缩」→「压缩意图注入」开启后，下方出现「压缩意图注入：子代理压缩工具」开关且默认显示「开启」；关闭它后父会话的下一次请求工具列表里不再有 `compact_subagent`（trace 有 `subagent-tool-unregistered`），再次开启后重新出现（`subagent-tool-registered`）；关闭「压缩意图注入」总开关时该子开关与其保存值一并隐藏，工具同样不可用。
 
-5. **模型自主申请特殊压缩工具开关（v0.6.2）**：设置 →「拒绝压缩」→「压缩意图注入」默认开启后，下方可见「模型自主申请特殊压缩工具」开关（默认开）。关闭后父会话下一次请求的工具列表不再有 `request_special_compaction`（trace 有 `self-compact-tool-unregistered`）；再次开启后重新出现（`self-compact-tool-registered`）。开启「最终防线」并让当前路由命中 `finalDefenseModels` 时，工具描述末尾出现英文提示；改变最终防线开关或路由/生效模型后，下一次对账触发 `reason=description-changed` 的撤销 + 重注册。关闭子开关后调用已持有的旧定义返回「已关闭」，不进入审批、不压缩。
+5. **模型自主申请特殊压缩工具开关（v0.6.2）**：设置 →「拒绝压缩」→「压缩意图注入」显式开启后（0.6.3 起默认关闭），下方可见「模型自主申请特殊压缩工具」开关（默认开）。关闭后父会话下一次请求的工具列表不再有 `request_special_compaction`（trace 有 `self-compact-tool-unregistered`）；再次开启后重新出现（`self-compact-tool-registered`）。开启「最终防线」并让当前路由命中 `finalDefenseModels` 时，工具描述末尾出现英文提示；改变最终防线开关或路由/生效模型后，下一次对账触发 `reason=description-changed` 的撤销 + 重注册。关闭子开关后调用已持有的旧定义返回「已关闭」，不进入审批、不压缩。
 
 ## 本地开发
 
 ```bash
 npm install --no-save @deepseek-ai/schemastery@^3.18.2   # optional peer；lib 顶层 import 了它，测试挂载路径需要能解析（CI 同款）
-npm test                                                 # 264 条：221 host + 43 client
+npm test                                                 # 282 条：235 host + 47 client
 node scripts/render-demo.mjs                             # 生成 demo.html——双击可看全部 UI 状态与真实动画
 ```
 
