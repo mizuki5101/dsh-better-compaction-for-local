@@ -1,7 +1,7 @@
 {
   "name": "dsh-better-compaction-for-local",
   "description": "DeepSeek Harness (DSH) plugin for controlling automatic context compaction: four control tiers, intent-guided summaries, and parent-managed subagent compaction. | 控制 DeepSeek Harness（DSH）自动上下文压缩的插件：四档控制、按保留意图引导摘要，并支持由主模型管理子代理压缩。",
-  "version": "0.6.4",
+  "version": "0.6.5",
   "type": "module",
   "main": "lib/index.js",
   "exports": {
@@ -10,6 +10,14 @@
     "./package.json": "./package.json"
   },
   "license": "MIT",
+  "author": "mizuki5101",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mizuki5101/dsh-better-compaction-for-local.git"
+  },
+  "bugs": {
+    "url": "https://github.com/mizuki5101/dsh-better-compaction-for-local/issues"
+  },
   "keywords": [
     "dsh",
     "dsh-plugin",
@@ -23,7 +31,8 @@
     "lib",
     "cordis.patch.yml",
     "README.md",
-    "CHANGELOG.md"
+    "CHANGELOG.md",
+    "LICENSE"
   ],
   "dsh": {
     "bundle": {
@@ -54,7 +63,6 @@
     }
   },
   "scripts": {
-    "test": "node --test test/smoke.mjs test/client-smoke.mjs",
-    "sim:overflow": "node scripts/overflow-sim.mjs"
+    "test": "node --test test/smoke.mjs test/client-smoke.mjs"
   }
 }

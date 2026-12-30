@@ -20,7 +20,9 @@ const TEST_TMP = mkdtempSync(path.join(tmpdir(), 'refuse-compaction-test-'))
 const TRACE_PATH = path.join(TEST_TMP, 'trace.ndjson')
 process.env.DSH_REFUSE_COMPACTION_TRACE = TRACE_PATH
 const { apply, Config, selectOverflowCandidates, checkOverflowFeasibility, patchEngine, inject } = await import('../lib/index.js')
-const { subagentRegistry } = await import('../lib/subagent-registry.js')
+const { subagentRegistry, isSubagentSession } = await import('../lib/subagent-registry.js')
+const { parseProfiles, matchProfiles, subagentExemptOn, guidedCompactionOn, PROFILE_SETTING_KEYS } = await import('../lib/config.js')
+const { resolveProfileForSession, effTierOf, effBoolOf, effNumberOf, effValueOf, sessionStates } = await import('../lib/state.js')
 
 const BRIDGE = Symbol.for('dsh.exa-distill.bridge')
 
@@ -52,12 +54,14 @@ function cell(value) {
   return { get: () => value }
 }
 
-function makeConfig({ tier = 'off', spareOverflow = false, overflowTakeover = false, promptBar = true, guidedCompaction = false, guidedKeepRounds = 1, subagentCompactTool = true, selfCompactNeverAutoApprove = false, selfCompactTool = true, tierThrows = false, autoResume = 'off', autoResumeMax = 2, autoResumeMinTail = 8192, outputGuard = 'auto', warmup = false, warmupIdleMs = 3000, warmupAwaitMaxMs = 60000, warmupModels = '*', contextAware = false, contextAwareModels = '*', contextAwareTool = true, contextAwareNote, finalDefense = false, finalDefenseModels = '*', finalDefensePercent = 0, finalDefenseTokens = 0, finalDefenseNote } = {}) {
+function makeConfig({ tier = 'off', spareOverflow = false, overflowTakeover = false, promptBar = true, subagentExempt = true, guidedCompaction = false, guidedKeepRounds = 1, subagentCompactTool = true, selfCompactNeverAutoApprove = false, selfCompactTool = true, tierThrows = false, autoResume = 'off', autoResumeMax = 2, autoResumeMinTail = 8192, outputGuard = 'auto', warmup = false, warmupIdleMs = 3000, warmupAwaitMaxMs = 60000, warmupModels = '*', contextAware = false, contextAwareModels = '*', contextAwareTool = true, contextAwareNote, finalDefense = false, finalDefenseModels = '*', finalDefensePercent = 0, finalDefenseTokens = 0, finalDefenseNote, profiles = [] } = {}) {
   return {
     tier: tierThrows ? { get() { throw new Error('cell exploded') } } : cell(tier),
     spareOverflow: cell(spareOverflow),
     overflowTakeover: cell(overflowTakeover),
     promptBar: cell(promptBar),
+    subagentExempt: cell(subagentExempt),
+    ...(profiles === null ? {} : { profiles: cell(profiles) }),
     // guidedCompaction / selfCompactTool 传 null = 配置里完全不写该键（验证默认值语义）。
     ...(guidedCompaction === null ? {} : { guidedCompaction: cell(guidedCompaction) }),
     guidedKeepRounds: cell(guidedKeepRounds),
@@ -171,6 +175,7 @@ function mockHarness({
   overflowTakeover = false,
   pruner,
   promptBar = true,
+  subagentExempt = true,
   guidedCompaction = false,
   guidedKeepRounds = 1,
   subagentCompactTool = true,
@@ -205,6 +210,7 @@ function mockHarness({
   finalDefensePercent = 0,
   finalDefenseTokens = 0,
   finalDefenseNote,
+  profiles = [],
 } = {}) {
   const traceStart = readTrace().length
   const activeEngine = engine ?? makeEngine({ config: engineConfig === null ? null : engineConfig })
@@ -377,7 +383,7 @@ function mockHarness({
       },
     },
   }
-  const config = makeConfig({ tier, spareOverflow, overflowTakeover, promptBar, guidedCompaction, guidedKeepRounds, subagentCompactTool, selfCompactNeverAutoApprove, selfCompactTool, tierThrows, autoResume, autoResumeMax, autoResumeMinTail, outputGuard, warmup, warmupIdleMs, warmupAwaitMaxMs, warmupModels, contextAware, contextAwareModels, contextAwareTool, contextAwareNote, finalDefense, finalDefenseModels, finalDefensePercent, finalDefenseTokens, finalDefenseNote })
+  const config = makeConfig({ tier, spareOverflow, overflowTakeover, promptBar, subagentExempt, guidedCompaction, guidedKeepRounds, subagentCompactTool, selfCompactNeverAutoApprove, selfCompactTool, tierThrows, autoResume, autoResumeMax, autoResumeMinTail, outputGuard, warmup, warmupIdleMs, warmupAwaitMaxMs, warmupModels, contextAware, contextAwareModels, contextAwareTool, contextAwareNote, finalDefense, finalDefenseModels, finalDefensePercent, finalDefenseTokens, finalDefenseNote, profiles })
   apply(ctx, config)
   /** 只追加到原始事件日志（不伪装成 surface 节点），用于模拟磁盘恢复的历史 turn/end 等。 */
   const appendLogEvent = (entry) => {
@@ -1976,36 +1982,59 @@ test('上下文感知：开启且路由命中、占用越过仪表阈值 → 注
   assert.equal(h2.toolRegistrations.length, 1, '工具不依赖阈值：路由命中即可用')
 })
 
-test('上下文感知：只对 contextAwareModels 命中的路由生效（子串、大小写不敏感）', async () => {
-  const h = mockHarness({ tokens: 65000, contextAware: true, contextAwareModels: 'basalt/qwen4-basalt-2' })
+test('上下文感知（0.6.4）：不再读取 contextAwareModels；开关按会话有效（全局开=全部模型，配置开=命中配置生效，配置关压过全局开）', async () => {
+  // 旧的生效模型列表已废弃：全局开启时，任意路由都生效（即使 contextAwareModels 不命中）
+  const legacyMiss = mockHarness({ tokens: 65000, contextAware: true, contextAwareModels: 'basalt/qwen4-basalt-2' })
   await flushProbe()
-  await preStep(h, 5)
-  assert.equal(contextNoteOf(h), '', '路由不命中 → 不注入')
-  assert.equal(h.toolRegistrations.length, 0, '路由不命中 → 不注册工具')
-
-  const h2 = mockHarness({ tokens: 65000, contextAware: true, contextAwareModels: 'test-provider/test-model' })
+  await preStep(legacyMiss, 5)
+  assert.ok(contextNoteOf(legacyMiss).includes('当前上下文余量还有 35000 token'), 'contextAwareModels 不再门控：全局开 + 路由不命中旧列表仍生效')
+  assert.equal(legacyMiss.toolRegistrations.length, 1)
+  // 路由切换也不再撤销/隐藏（0.6.4 起只看会话有效开关）
+  await preStep(legacyMiss, 5, [], { provider: 'other', model: 'x' }, 2)
+  assert.ok(contextNoteOf(legacyMiss).includes('35000'), '路由切换不影响已冻结的余量提示')
+  assert.equal(legacyMiss.toolRegistrations.length, 1)
+  assert.equal(legacyMiss.toolRegistrations[0].disposed, false)
+  // 全局关闭 → 不注入、不注册（即使 contextAwareModels 命中）
+  const globalOff = mockHarness({ tokens: 65000, contextAware: false, contextAwareModels: 'test-provider/test-model' })
   await flushProbe()
-  await preStep(h2, 5)
-  assert.ok(contextNoteOf(h2).includes('当前上下文余量还有 35000 token'))
-  assert.equal(h2.toolRegistrations.length, 1)
-
-  const h3 = mockHarness({ tokens: 65000, contextAware: true, contextAwareModels: 'TEST-PROVIDER' })
+  await preStep(globalOff, 5)
+  assert.equal(contextNoteOf(globalOff), '')
+  assert.equal(globalOff.toolRegistrations.length, 0)
+  // 全局关 + 命中配置开 → 对该配置路由的会话生效（门控隐式为该配置 models）
+  const profileOn = mockHarness({
+    tokens: 65000, contextAware: false, contextAwareModels: 'basalt/qwen4-basalt-2',
+    profiles: [{ name: 'ctx-on', models: 'test-provider/test-model', contextAware: true }],
+  })
   await flushProbe()
-  await preStep(h3, 5)
-  assert.ok(contextNoteOf(h3) !== '', '裸 provider 候选中子串命中、大小写不敏感')
+  await preStep(profileOn, 5)
+  assert.ok(contextNoteOf(profileOn).includes('当前上下文余量还有 35000 token'), '命中配置 contextAware=true 覆盖全局关')
+  assert.equal(profileOn.toolRegistrations.length, 1)
+  // 全局开 + 命中配置关 → 配置关压过全局开（Q-A）
+  const profileOff = mockHarness({
+    tokens: 65000, contextAware: true,
+    profiles: [{ name: 'ctx-off', models: 'test-provider/test-model', contextAware: false }],
+  })
+  await flushProbe()
+  await preStep(profileOff, 5)
+  assert.equal(contextNoteOf(profileOff), '', '配置显式关压过全局开')
+  assert.equal(profileOff.toolRegistrations.length, 0)
 })
 
-test('上下文感知：路由切换 → 工具随 agent 作用域对账（撤销/重挂）', async () => {
-  const h = mockHarness({ tokens: 65000, contextAware: true, contextAwareModels: 'test-provider/test-model' })
+test('上下文感知：开关变化 → 工具随 agent 作用域对账（撤销/重挂）', async () => {
+  const h = mockHarness({ tokens: 65000, contextAware: true })
   await flushProbe()
   await preStep(h, 5)
   assert.equal(h.toolRegistrations.length, 1)
   assert.equal(h.toolRegistrations[0].disposed, false)
-  await preStep(h, 5, [], { provider: 'other', model: 'x' }, 2)
-  assert.equal(h.toolRegistrations[0].disposed, true, '离开命中路由 → 撤销')
-  assert.equal(contextNoteOf(h), '', '路由不命中 → 余量提示隐藏')
+  // 运行中关闭全局开关（无配置命中 → 会话有效值跟随全局）→ 撤销 + 余量提示清空
+  h.config.contextAware = cell(false)
   await preStep(h, 6, [], { provider: 'test-provider', model: 'test-model' }, 1)
-  assert.equal(h.toolRegistrations.length, 2, '回到命中路由 → 重挂')
+  assert.equal(h.toolRegistrations[0].disposed, true, '关闭开关 → 撤销')
+  assert.equal(contextNoteOf(h), '', '关闭开关 → 余量提示隐藏')
+  // 再打开 → 重挂
+  h.config.contextAware = cell(true)
+  await preStep(h, 7, [], { provider: 'test-provider', model: 'test-model' }, 1)
+  assert.equal(h.toolRegistrations.length, 2, '重新开启 → 重挂')
   assert.equal(h.toolRegistrations[1].disposed, false)
 })
 
@@ -2062,43 +2091,102 @@ test('上下文感知：自定义模板占位符 + 关闭工具时 toolHint 为�
   assert.equal(h.toolRegistrations.length, 0, '工具关闭 → 不注册')
 })
 
-test('预热门控：warmupModels 不命中 → 不排程、不发预热（trace model-gate）', async () => {
+test('预热门控（0.6.4）：warmupModels 已废弃不再门控；开关按会话有效（命中配置关压过全局开 / 命中配置开覆盖全局关 / 未命中跟随全局）', async () => {
+  // 旧 warmupModels 不命中 → 不再跳过（全局开启时全部模型生效）
   const seen = []
   async function* warmStream(options) { seen.push(options); yield { type: 'finish' } }
-  const h = mockHarness({ warmup: true, warmupIdleMs: 0, warmupModels: 'basalt/qwen4-basalt-2', llmStream: warmStream, derivedMessages: WARM_MESSAGES })
+  const legacy = mockHarness({ warmup: true, warmupIdleMs: 0, warmupModels: 'basalt/qwen4-basalt-2', llmStream: warmStream, derivedMessages: WARM_MESSAGES })
   await flushProbe()
-  await primeSnapshot(h)
-  await fireCompactionEnd(h)
+  await primeSnapshot(legacy)
+  await fireCompactionEnd(legacy)
   await settleWarmup()
-  assert.equal(seen.length, 0)
-  assert.ok(traceEvents(h.traceStart).some(e => e.ev === 'warmup-skip' && e.why === 'model-gate' && e.stage === 'trigger'))
-  assert.equal(traceEvents(h.traceStart).filter(e => e.ev === 'warmup-scheduled').length, 0)
+  assert.equal(seen.length, 1, 'warmupModels 不再门控：全局开 → 预热照常')
+  assert.equal(traceEvents(legacy.traceStart).some(e => e.ev === 'warmup-skip' && e.why === 'model-gate'), false, '不再出现 model-gate skip')
+  // 全局关 + 命中配置开（含 idle 延迟覆盖）→ 生效
+  const seenProfile = []
+  async function* warmStreamProfile(options) { seenProfile.push(options); yield { type: 'finish' } }
+  const profileOn = mockHarness({
+    warmup: false, warmupIdleMs: 100000, warmupModels: 'basalt/qwen4-basalt-2', llmStream: warmStreamProfile, derivedMessages: WARM_MESSAGES,
+    profiles: [{ name: 'warm-on', models: 'test-provider/test-model', warmup: true, warmupIdleMs: 0 }],
+  })
+  await flushProbe()
+  await primeSnapshot(profileOn)
+  await fireCompactionEnd(profileOn)
+  await settleWarmup()
+  assert.equal(seenProfile.length, 1, '命中配置 warmup=true 覆盖全局关；warmupIdleMs 也读配置覆盖')
+  // 全局开 + 命中配置关 → 不排程、不发预热
+  const seenOff = []
+  async function* warmStreamOff(options) { seenOff.push(options); yield { type: 'finish' } }
+  const profileOff = mockHarness({
+    warmup: true, warmupIdleMs: 0, llmStream: warmStreamOff, derivedMessages: WARM_MESSAGES,
+    profiles: [{ name: 'warm-off', models: 'test-provider/test-model', warmup: false }],
+  })
+  await flushProbe()
+  await primeSnapshot(profileOff)
+  await fireCompactionEnd(profileOff)
+  await settleWarmup()
+  assert.equal(seenOff.length, 0, '配置显式关压过全局开：不排程')
+  assert.equal(traceEvents(profileOff.traceStart).filter(e => e.ev === 'warmup-scheduled' || e.ev === 'warmup-done').length, 0)
+  // 未命中配置（其他路由）→ 跟随全局开
+  const seenMiss = []
+  async function* warmStreamMiss(options) { seenMiss.push(options); yield { type: 'finish' } }
+  const miss = mockHarness({
+    warmup: true, warmupIdleMs: 0, llmStream: warmStreamMiss, derivedMessages: WARM_MESSAGES,
+    profiles: [{ name: 'warm-other', models: 'other/model', warmup: false }],
+  })
+  await flushProbe()
+  await primeSnapshot(miss)
+  await fireCompactionEnd(miss)
+  await settleWarmup()
+  assert.equal(seenMiss.length, 1, '未命中配置 → 跟随全局开')
 })
 
-test('预热门控：warmupModels 命中（完整串/裸 provider）→ 照常预热', async () => {
-  for (const spec of ['test-provider/test-model', 'test-provider']) {
-    const seen = []
-    async function* warmStream(options) { seen.push(options); yield { type: 'finish' } }
-    const h = mockHarness({ warmup: true, warmupIdleMs: 0, warmupModels: spec, llmStream: warmStream, derivedMessages: WARM_MESSAGES })
-    await flushProbe()
-    await primeSnapshot(h)
-    await fireCompactionEnd(h)
-    await settleWarmup()
-    assert.equal(seen.length, 1, `命中 ${spec} 应预热`)
-  }
-})
-
-test('预热门控：排程后路由变了 → run 前复核跳过', async () => {
+test('预热门控：手动 /warmup 自检同样按会话有效开关（配置开覆盖全局关；配置关压过全局开）；旧 warmupModels 不再限制', async () => {
   const seen = []
   async function* warmStream(options) { seen.push(options); yield { type: 'finish' } }
-  const h = mockHarness({ warmup: true, warmupIdleMs: 30, warmupModels: 'test-provider/test-model', llmStream: warmStream, derivedMessages: WARM_MESSAGES })
+  const on = mockHarness({
+    warmup: false, warmupModels: 'basalt/qwen4-basalt-2', llmStream: warmStream, derivedMessages: WARM_MESSAGES,
+    profiles: [{ name: 'manual-warm', models: 'test-provider/test-model', warmup: true }],
+  })
+  await flushProbe()
+  await primeSnapshot(on)
+  const warmupCmd = on.commands.find(c => c.name === 'warmup')
+  assert.ok(warmupCmd)
+  const res = await warmupCmd.handler({ agent: on.agent, signal: new AbortController().signal })
+  assert.equal(res.kind, 'success', res.text)
+  assert.equal(seen.length, 2, '冷 + 热两次自检流')
+  assert.equal(seen[0].maxTokens, 1)
+  const off = mockHarness({
+    warmup: true, llmStream: warmStream, derivedMessages: WARM_MESSAGES,
+    profiles: [{ name: 'manual-warm-off', models: 'test-provider/test-model', warmup: false }],
+  })
+  await flushProbe()
+  await primeSnapshot(off)
+  const offRes = await off.commands.find(c => c.name === 'warmup').handler({ agent: off.agent, signal: new AbortController().signal })
+  assert.equal(offRes.kind, 'error')
+  assert.match(offRes.text, /off/)
+})
+
+test('预热等待上限 warmupAwaitMaxMs 按配置覆盖（全局 100000、配置 20 → pre-step 快速超时放行）', async () => {
+  let release
+  const gate = new Promise(r => { release = r })
+  async function* warmStream() { await gate; yield { type: 'finish' } }
+  const h = mockHarness({
+    warmup: true, warmupIdleMs: 0, warmupAwaitMaxMs: 100000, llmStream: warmStream, derivedMessages: WARM_MESSAGES,
+    profiles: [{ name: 'warm-await', models: 'test-provider/test-model', warmupAwaitMaxMs: 20 }],
+  })
   await flushProbe()
   await primeSnapshot(h)
   await fireCompactionEnd(h)
-  h.agent.model.current = () => ({ provider: 'other', model: 'x' })
-  await new Promise(r => setTimeout(r, 80))
-  assert.equal(seen.length, 0)
-  assert.ok(traceEvents(h.traceStart).some(e => e.ev === 'warmup-skip' && e.stage === 'run' && e.why === 'model-gate'))
+  await settleWarmup(2)
+  const t0 = Date.now()
+  await preStep(h, 4)
+  const elapsed = Date.now() - t0
+  assert.ok(elapsed < 1000, `配置覆盖等待上限后应迅速放行，实际 ${elapsed}ms`)
+  assert.ok(traceEvents(h.traceStart).some(e => e.ev === 'warmup-timeout'))
+  assert.equal(traceEvents(h.traceStart).filter(e => e.ev === 'warmup-abort').length, 0, '超时不 abort')
+  release()
+  await settleWarmup()
 })
 
 test('预热门控：手动 /warmup 自检不受 warmupModels 限制', async () => {
@@ -2477,21 +2565,40 @@ test('最终防线：只填一项；两项都没填或填 0 不触发；窗口�
   assert.equal(noWindow.agent.steers.length, 0, '窗口非法 → 不触发')
 })
 
-test('最终防线：总开关关闭 / 路由不命中时不触发；路由命中（完整串、裸 provider、大小写不敏感）才触发', async () => {
+test('最终防线（0.6.4）：finalDefenseModels 已废弃不再门控；开关按会话有效（全局关不触发、全局开全部触发、配置开覆盖全局关、配置关压过全局开）', async () => {
   const off = mockHarness({ tokens: 99000, finalDefense: false, finalDefenseTokens: 5000 })
   await preStep(off, 1)
   await toolResultReturned(off)
-  assert.equal(off.agent.steers.length, 0, '总开关关闭 → 不触发')
-  const miss = mockHarness({ tokens: 99000, finalDefense: true, finalDefenseTokens: 5000, finalDefenseModels: 'basalt/qwen4-basalt-2' })
+  assert.equal(off.agent.steers.length, 0, '全局关闭且无配置 → 不触发')
+  // 旧 finalDefenseModels 路由不命中 → 不再门控（全局开 + 阈值为全局值）
+  const legacyMiss = mockHarness({ tokens: 99000, finalDefense: true, finalDefenseTokens: 5000, finalDefenseModels: 'basalt/qwen4-basalt-2' })
+  await preStep(legacyMiss, 1)
+  await toolResultReturned(legacyMiss)
+  assert.equal(legacyMiss.agent.steers.length, 1, 'finalDefenseModels 不再门控：全局开 → 触发')
+  // 全局关 + 命中配置开（阈值继承全局）→ 触发
+  const profileOn = mockHarness({
+    tokens: 99000, finalDefense: false, finalDefenseTokens: 5000, finalDefenseModels: 'basalt/qwen4-basalt-2',
+    profiles: [{ name: 'def-on', models: 'test-provider/test-model', finalDefense: true }],
+  })
+  await preStep(profileOn, 1)
+  await toolResultReturned(profileOn)
+  assert.equal(profileOn.agent.steers.length, 1, '命中配置 finalDefense=true 覆盖全局关（且不看 finalDefenseModels）')
+  // 全局开 + 命中配置关 → 配置关压过全局开（Q-A）
+  const profileOff = mockHarness({
+    tokens: 99000, finalDefense: true, finalDefenseTokens: 5000,
+    profiles: [{ name: 'def-off', models: 'test-provider/test-model', finalDefense: false }],
+  })
+  await preStep(profileOff, 1)
+  await toolResultReturned(profileOff)
+  assert.equal(profileOff.agent.steers.length, 0, '配置显式关压过全局开 → 不触发')
+  // 未命中配置 → 跟随全局开
+  const miss = mockHarness({
+    tokens: 99000, finalDefense: true, finalDefenseTokens: 5000,
+    profiles: [{ name: 'def-other', models: 'other/model', finalDefense: false }],
+  })
   await preStep(miss, 1)
   await toolResultReturned(miss)
-  assert.equal(miss.agent.steers.length, 0, '路由不命中 → 不触发')
-  for (const spec of ['TEST-PROVIDER/test-model', 'test-provider', 'Test-Model']) {
-    const hit = mockHarness({ tokens: 99000, finalDefense: true, finalDefenseTokens: 5000, finalDefenseModels: spec })
-    await preStep(hit, 1)
-    await toolResultReturned(hit)
-    assert.equal(hit.agent.steers.length, 1, '命中 ' + spec + ' 应触发')
-  }
+  assert.equal(miss.agent.steers.length, 1, '未命中配置 → 跟随全局开')
 })
 
 test('最终防线：思考中触发 → 通过 steer 把自定义 user notice 送入下一步；默认文案含占位符值', async () => {
@@ -2712,10 +2819,10 @@ test('最终防线：state.json 上报最终防线状态（enabled/models/percen
 /* 15. 可引导压缩（guided compaction）：自动保留最近 N 轮 + 用户意图注入           */
 /* -------------------------------------------------------------------------- */
 
-test('压缩意图注入：总开关默认开启（true），guidedKeepRounds 默认 1', () => {
+test('压缩意图注入：总开关默认关闭（false），guidedKeepRounds 默认 1', () => {
   const cfg = Config({})
   assert.equal(typeof cfg.guidedCompaction.get, 'function', 'guidedCompaction 是 volatile 活单元格')
-  assert.equal(cfg.guidedCompaction.get(), true, '压缩意图注入默认开启')
+  assert.equal(cfg.guidedCompaction.get(), false, '压缩意图注入默认关闭')
   assert.equal(typeof cfg.guidedKeepRounds.get, 'function')
   assert.equal(cfg.guidedKeepRounds.get(), 1)
 })
@@ -3237,17 +3344,17 @@ test('压缩意图注入显式关闭：摘要请求不做任何注入（原 inpu
   assert.equal(mounted.guidedKeepRounds, 1)
 })
 
-test('压缩意图注入：配置缺省（undefined）视为默认开启（mounted、摘要自动参考、state.json）', async () => {
+test('压缩意图注入：配置缺省（undefined）视为默认关闭（mounted、摘要零注入、state.json）', async () => {
   const h = mockHarness({ tier: 'off', guidedCompaction: null, surfaceEvents: twoTurnSurface() })
   const mounted = traceEvents(h.traceStart).find(e => e.ev === 'mounted')
-  assert.equal(mounted.guidedCompaction, true, '缺省视为开启')
+  assert.equal(mounted.guidedCompaction, false, '缺省视为关闭')
   const input = twoTurnInput()
   await h.engine.summarize(input, h.agent, new AbortController().signal)
-  assert.notEqual(h.engine.summarizeCalls[0].input, input, '开启后构造新的摘要输入')
-  assert.match(JSON.stringify(h.engine.summarizeCalls[0].input.messages), /Recent-rounds reference/)
-  assert.ok(traceEvents(h.traceStart).some(e => e.ev === 'guide-summary-inject' && e.rounds === 1))
+  assert.equal(h.engine.summarizeCalls[0].input, input, '缺省关闭：原 input 原样委托')
+  assert.ok(!JSON.stringify(h.engine.summarizeCalls[0].input).includes('COMPACTION GUIDANCE'))
+  assert.equal(traceEvents(h.traceStart).filter(e => e.ev === 'guide-summary-inject').length, 0, '关闭时不记录注入')
   const st = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=1` })
-  assert.equal(st.json.guide.enabled, true, 'state.json guide.enabled=true')
+  assert.equal(st.json.guide.enabled, false, 'state.json guide.enabled=false')
 })
 
 test('压缩意图注入显式关闭：guide/begin 与 guide/commit 被拒（disabled），不压缩不进入引导态；guide/cancel 幂等', async () => {
@@ -4278,8 +4385,9 @@ function subagentHarness({
   guidedCompaction = true, subagentCompactTool = true, tier = 'off', tokens = 0, childTokens = 0, contextWindow = 100000,
   engine, childSurfaceEvents, childStatus = 'idle', noService = false,
   finalDefense = false, finalDefenseTokens = 0, autoResume = 'off', warmup = false,
+  subagentExempt = true, profiles = [],
 } = {}) {
-  const h = mockHarness({ guidedCompaction, subagentCompactTool, tier, tokens, contextWindow, engine: engine ?? makeEngine({ summarizeOnNow: true }), finalDefense, finalDefenseTokens, autoResume, warmup })
+  const h = mockHarness({ guidedCompaction, subagentCompactTool, tier, tokens, contextWindow, engine: engine ?? makeEngine({ summarizeOnNow: true }), finalDefense, finalDefenseTokens, autoResume, warmup, subagentExempt, profiles })
   sessionCounter += 1
   const childSid = `child-${sessionCounter}`
   const child = {
@@ -4402,7 +4510,8 @@ test('compact_subagent：门控与参数校验——功能关闭 / 无意图 / �
 })
 
 test('compact_subagent：子代理空闲（回合之间）→ 立即带意图压缩；不写 allowOnceTurn；返回压缩后读数', async () => {
-  const h = subagentHarness({ childTokens: 72000, tier: 'forbid' })
+  // 子代理豁免默认开启（0.6.3）：本用例验证「豁免关」时子代理仍按档位被拦截。
+  const h = subagentHarness({ childTokens: 72000, tier: 'forbid', subagentExempt: false })
   const tool = toolOf(h).def
   const value = await tool.execute({ agent: 'worker', intent: '重点保留接口签名与测试结论' }, { agent: h.agent, signal: new AbortController().signal })
   assert.equal(value.outcome, 'compacted')
@@ -4611,7 +4720,7 @@ test('子代理压缩工具开关：schema 默认开启；意图注入开启且�
   const cfg = Config({})
   assert.equal(typeof cfg.subagentCompactTool.get, 'function', 'subagentCompactTool 是 volatile 活单元格')
   assert.equal(cfg.subagentCompactTool.get(), true, '默认开启')
-  assert.equal(cfg.guidedCompaction.get(), true, '总开关默认开启')
+  assert.equal(cfg.guidedCompaction.get(), false, '总开关默认关闭')
   assert.equal(cfg.guidedKeepRounds.get(), 1, '最近 N 轮参考不受影响')
   const toolOff = subagentHarness({ guidedCompaction: true, subagentCompactTool: false })
   assert.equal(toolOff.toolRegistrations.some(r => r.def.name === 'compact_subagent'), false, '子开关关闭 → 不注册工具')
@@ -4721,6 +4830,8 @@ function selfHarness({
   contextAware = false,
   tokensByNode,
   llmStream,
+  profiles = [],
+  subagentExempt = true,
 } = {}) {
   const h = mockHarness({
     guidedCompaction,
@@ -4734,6 +4845,8 @@ function selfHarness({
     spareOverflow,
     tier,
     contextAware,
+    profiles,
+    subagentExempt,
     ...(tokensByNode === undefined ? {} : { tokensByNode }),
     ...(llmStream === undefined ? {} : { llmStream }),
     surfaceEvents,
@@ -4789,7 +4902,7 @@ test('selfCompactNeverAutoApprove：schema 默认关闭且为活单元格', () =
   const cfg = Config({})
   assert.equal(typeof cfg.selfCompactNeverAutoApprove.get, 'function', 'selfCompactNeverAutoApprove 是 volatile 活单元格')
   assert.equal(cfg.selfCompactNeverAutoApprove.get(), false, '默认关闭')
-  assert.equal(cfg.guidedCompaction.get(), true, '总开关默认开启')
+  assert.equal(cfg.guidedCompaction.get(), false, '总开关默认关闭')
 })
 
 test('request_special_compaction：ask 策略 + 默认开关 → 走审批请求；批准后回合内压缩并注入意图', async () => {
@@ -4954,11 +5067,11 @@ test('state.json：guide.selfCompactNeverAutoApprove 随配置与总开关', asy
 /* 19. 0.6.2：selfCompactTool 开关与工具描述的路由联动                          */
 /* -------------------------------------------------------------------------- */
 
-test('0.6.2 selfCompactTool：schema 默认开启且为活单元格；guidedCompaction 默认开', () => {
+test('0.6.2 selfCompactTool：schema 默认开启且为活单元格；guidedCompaction 默认关', () => {
   const cfg = Config({})
   assert.equal(typeof cfg.selfCompactTool.get, 'function', 'selfCompactTool 是 volatile 活单元格')
   assert.equal(cfg.selfCompactTool.get(), true, '模型自主申请特殊压缩工具默认开启')
-  assert.equal(cfg.guidedCompaction.get(), true, '压缩意图注入默认开启')
+  assert.equal(cfg.guidedCompaction.get(), false, '压缩意图注入默认关闭')
 })
 
 test('0.6.2 selfCompactTool：默认开启才注册；关闭即撤销并拒绝旧定义；缺省视为开', async () => {
@@ -4979,23 +5092,28 @@ test('0.6.2 selfCompactTool：默认开启才注册；关闭即撤销并拒绝�
   assert.equal(on.engine.regionCalls.length, 0, '不执行压缩')
 })
 
-test('0.6.2 selfCompactTool：工具描述按最终防线开关与当前路由追加英文联动句', () => {
+test('0.6.2/0.6.4 selfCompactTool：工具描述按会话有效最终防线开关追加英文联动句（不再看 finalDefenseModels）', () => {
   const hint = 'When context headroom is low, prioritize completing the handoff first, then try calling this tool to steer the compaction direction.'
   const plain = selfToolOf(selfHarness({ approval: makeApprovalMock(), finalDefense: false })).def
-  assert.equal(plain.description.includes(hint), false, '最终防线关闭 → 不追加联动句')
-  const hit = selfToolOf(selfHarness({
-    approval: makeApprovalMock(), finalDefense: true, finalDefenseModels: 'test-provider/test-model',
-  })).def
-  assert.ok(hit.description.includes(hint), '最终防线开启且路由命中 → 追加联动句')
-  const miss = selfToolOf(selfHarness({
+  assert.equal(plain.description.includes(hint), false, '最终防线关闭（无配置）→ 不追加联动句')
+  const on = selfToolOf(selfHarness({
     approval: makeApprovalMock(), finalDefense: true, finalDefenseModels: 'other/model',
   })).def
-  assert.equal(miss.description.includes(hint), false, '最终防线开启但路由不命中 → 不追加')
-  const defHit = selfToolOf(selfHarness({ approval: makeApprovalMock(), finalDefense: true })).def
-  assert.ok(defHit.description.includes(hint), 'finalDefenseModels=* 时缺省路由也命中')
+  assert.ok(on.description.includes(hint), '最终防线全局开启 → 追加联动句（finalDefenseModels 不再门控）')
+  // 全局关 + 命中配置开 → 追加；全局开 + 命中配置关 → 不追加
+  const profileOn = selfToolOf(selfHarness({
+    approval: makeApprovalMock(), finalDefense: false,
+    profiles: [{ name: 'def-on', models: 'test-provider/test-model', finalDefense: true }],
+  })).def
+  assert.ok(profileOn.description.includes(hint), '命中配置 finalDefense=true 覆盖全局关 → 追加')
+  const profileOff = selfToolOf(selfHarness({
+    approval: makeApprovalMock(), finalDefense: true, finalDefenseModels: 'test-provider/test-model',
+    profiles: [{ name: 'def-off', models: 'test-provider/test-model', finalDefense: false }],
+  })).def
+  assert.equal(profileOff.description.includes(hint), false, '配置显式关压过全局开 → 不追加')
 })
 
-test('0.6.2 selfCompactTool：最终防线开关或路由变化导致描述变化时撤销并重注册', () => {
+test('0.6.2/0.6.4 selfCompactTool：最终防线开关变化导致描述变化时撤销并重注册；配置覆盖固定的会话不随全局开关变化', () => {
   const hint = 'When context headroom is low, prioritize completing the handoff first, then try calling this tool to steer the compaction direction.'
   const h = selfHarness({ approval: makeApprovalMock(), finalDefense: false })
   const first = selfToolOf(h)
@@ -5012,24 +5130,25 @@ test('0.6.2 selfCompactTool：最终防线开关或路由变化导致描述变�
   assert.ok(second.def.description.includes(hint), '新描述含联动句')
   assert.ok(traceEvents(h.traceStart).some(e => e.ev === 'self-compact-tool-unregistered' && e.reason === 'description-changed'))
   assert.ok(traceEvents(h.traceStart).some(e => e.ev === 'self-compact-tool-registered' && e.reason === 'description-changed'))
-  // 路由不再命中最终防线生效模型 → 描述变回无联动句，同样触发重注册。
-  h.config.finalDefenseModels = cell('other/model')
+  // 关闭全局开关 → 描述变回无联动句，同样触发重注册。
+  h.config.finalDefense = cell(false)
   h.listeners['agent/created']({ agent: h.agent })
-  assert.equal(second.disposed, true, '路由变化后旧注册已撤销')
+  assert.equal(second.disposed, true, '关闭后旧注册已撤销')
   const third = h.toolRegistrations.filter(r => r.def.name === 'request_special_compaction').at(-1)
   assert.notEqual(third, second)
-  assert.equal(third.def.description.includes(hint), false, '路由不命中后又去掉联动句')
-  // 恢复命中当前路由，再改动 agent 的当前路由 → 描述随路由变化再次重注册。
-  h.config.finalDefenseModels = cell('test-provider/test-model')
-  h.listeners['agent/created']({ agent: h.agent })
-  assert.equal(third.disposed, true, '恢复命中后旧注册已撤销')
-  const fourth = h.toolRegistrations.filter(r => r.def.name === 'request_special_compaction').at(-1)
-  assert.ok(fourth.def.description.includes(hint), '当前路由命中 → 带联动句')
-  h.agent.model.current = () => ({ provider: 'other', model: 'other-model' })
-  h.listeners['agent/created']({ agent: h.agent })
-  assert.equal(fourth.disposed, true, '当前路由变化后旧注册已撤销')
-  const fifth = h.toolRegistrations.filter(r => r.def.name === 'request_special_compaction').at(-1)
-  assert.equal(fifth.def.description.includes(hint), false, '当前路由不再命中 → 去掉联动句')
+  assert.equal(third.def.description.includes(hint), false, '关闭后又去掉联动句')
+  // 配置覆盖固定的会话：命中配置 finalDefense=false 压过全局开 → 全局开关切换不改变其描述
+  const pinned = selfHarness({
+    approval: makeApprovalMock(), finalDefense: false,
+    profiles: [{ name: 'def-off', models: 'test-provider/test-model', finalDefense: false }],
+  })
+  const pinnedTool = selfToolOf(pinned)
+  const pinnedBefore = pinned.toolRegistrations.filter(r => r.def.name === 'request_special_compaction').length
+  pinned.config.finalDefense = cell(true)
+  pinned.listeners['agent/created']({ agent: pinned.agent })
+  assert.equal(pinned.toolRegistrations.filter(r => r.def.name === 'request_special_compaction').length, pinnedBefore, '配置覆盖固定：全局开不改变描述/不重注册')
+  assert.equal(pinnedTool.disposed, false)
+  assert.equal(pinnedTool.def.description.includes(hint), false)
 })
 
 test('state.json：guide.selfCompactTool 随配置与总开关', async () => {
@@ -5301,4 +5420,761 @@ test('0.6.1 读数口径：pre-overflow 退役旧提示条用新鲜快照并记�
   assert.ok(takeover.postMeasuredAt > 0)
   assert.equal(takeover.postTokens, undefined, '旧的歧义字段不再写入 trace')
   assert.equal(takeover.armed, false)
+})
+
+/* -------------------------------------------------------------------------- */
+/* 20. 0.6.3：多配置（profiles）/ 精确路由 / 冲突回退 / 子代理豁免               */
+/* -------------------------------------------------------------------------- */
+
+test('0.6.3 配置：subagentExempt 默认开启；profiles 默认空数组；guidedCompaction 默认关并声明改变压缩语义', () => {
+  const cfg = Config({})
+  assert.equal(typeof cfg.subagentExempt.get, 'function', 'subagentExempt 是 volatile 活单元格')
+  assert.equal(cfg.subagentExempt.get(), true, '子代理豁免默认开启')
+  assert.equal(typeof cfg.profiles.get, 'function', 'profiles 是 volatile 活单元格')
+  assert.deepEqual(cfg.profiles.get(), [], 'profiles 默认空数组')
+  assert.equal(cfg.guidedCompaction.get(), false, '压缩意图注入默认关闭')
+  const guidedDesc = String(Config.dict?.guidedCompaction?.meta?.description ?? '')
+  assert.match(guidedDesc, /不再等于 DSH 原生/, 'schema 描述声明开启会改变压缩语义')
+  assert.match(guidedDesc, /默认关闭/)
+  const profilesDesc = String(Config.dict?.profiles?.meta?.description ?? '')
+  assert.match(profilesDesc, /精确/)
+  // 助手判定（缺省语义）
+  assert.equal(guidedCompactionOn({}), false, 'guidedCompactionOn 缺省视为关')
+  assert.equal(guidedCompactionOn({ guidedCompaction: cell(true) }), true)
+  assert.equal(subagentExemptOn({}), true, 'subagentExemptOn 缺省视为开')
+  assert.equal(subagentExemptOn({ subagentExempt: cell(false) }), false)
+  // schema 未填字段不写入（未填=跟随全局）
+  const withProfile = Config({ profiles: [{ name: 'p', models: 'Provider/Model', tier: 'forbid' }] })
+  const raw = withProfile.profiles.get()
+  assert.equal(raw.length, 1)
+  assert.equal(raw[0].tier, 'forbid')
+  assert.equal(Object.prototype.hasOwnProperty.call(raw[0], 'guidedCompaction'), false, '未填字段不落默认值')
+  assert.throws(() => Config({ profiles: [{ name: '   ', models: 'p/m' }] }), /name/, 'name 必填非空（纯空白被 schema 拒绝）')
+})
+
+test('0.6.3 parseProfiles / matchProfiles：精确大小写不敏感整串、models 空永不命中、多命中冲突', () => {
+  const raw = [
+    { name: ' A ', models: 'Provider/Model-X, other/one  provider/model-y', tier: 'forbid', spareOverflow: false, promptBar: true, guidedKeepRounds: 3, ignored: 'x' },
+    { name: '', models: 'provider/model-x' },
+    { name: 'Empty', models: '' },
+  ]
+  const profiles = parseProfiles(raw)
+  assert.equal(profiles.length, 2, '空 name 被跳过')
+  assert.equal(profiles[0].name, 'A')
+  assert.deepEqual(profiles[0].models, ['provider/model-x', 'other/one', 'provider/model-y'])
+  assert.deepEqual(profiles[0].settings, { tier: 'forbid', spareOverflow: false, promptBar: true, guidedKeepRounds: 3 })
+  assert.deepEqual(parseProfiles(profiles), profiles, 'parseProfiles 幂等（已解析快照可再传入）')
+  assert.deepEqual(parseProfiles(cell(raw)), profiles, 'volatile 单元格可解包')
+  assert.equal(parseProfiles(undefined).length, 0)
+  // 精确整串、大小写不敏感
+  assert.deepEqual(matchProfiles(profiles, 'PROVIDER', 'model-x').hits.map(h => h.name), ['A'])
+  assert.equal(matchProfiles(profiles, 'PROVIDER', 'model').hits.length, 0, '不做子串匹配')
+  assert.equal(matchProfiles(profiles, 'provider/model', 'x').hits.length, 0, '不做跨段子串匹配')
+  assert.equal(matchProfiles(profiles, '', 'model-x').hits.length, 0, '空 provider 不命中')
+  assert.equal(matchProfiles(profiles, 'provider', '').hits.length, 0, '空 model 不命中')
+  assert.equal(matchProfiles(profiles, 'provider', 'model-x').conflict, false)
+  // models 留空永不命中
+  assert.equal(matchProfiles(profiles, 'anything', 'at-all').hits.length, 0)
+  // 多命中即冲突
+  const conflict = matchProfiles([
+    { name: 'one', models: 'p/m', tier: 'forbid' },
+    { name: 'two', models: 'P/M', tier: 'manual' },
+  ], 'p', 'm')
+  assert.equal(conflict.hits.length, 2)
+  assert.equal(conflict.conflict, true)
+  // 同一条配置里重复令牌不会自造冲突
+  const dedup = matchProfiles([{ name: 'solo', models: 'p/m p/m' }], 'p', 'm')
+  assert.equal(dedup.hits.length, 1)
+  assert.equal(dedup.conflict, false)
+})
+
+test('0.6.5 matchProfiles：三档令牌（* 通配 / provider 前缀 / provider/model 精确）与特异性排序', () => {
+  const raw = [
+    { name: 'wild', models: '*' },
+    { name: 'prov', models: 'provider' },
+    { name: 'exact', models: 'provider/model-x' },
+    { name: 'other', models: 'other/one' },
+  ]
+  const profiles = parseProfiles(raw)
+  // 精确优先于前缀与通配
+  const e = matchProfiles(profiles, 'provider', 'model-x')
+  assert.deepEqual(e.hits.map(h => h.name), ['exact'], '精确命中取最高优先')
+  assert.equal(e.conflict, false)
+  // 同 provider 下其它模型命中前缀
+  const f = matchProfiles(profiles, 'PROVIDER', 'model-y')
+  assert.deepEqual(f.hits.map(h => h.name), ['prov'], 'provider 前缀命中该 provider 全部模型')
+  // 无更精确令牌的路由命中通配
+  const w = matchProfiles(profiles, 'anything', 'at-all')
+  assert.deepEqual(w.hits.map(h => h.name), ['wild'], '* 匹配任意路由')
+  // 前缀优先于通配
+  const p2 = matchProfiles(profiles, 'other', 'one')
+  assert.deepEqual(p2.hits.map(h => h.name), ['other'], '精确 > 前缀 > 通配')
+  // 同特异性跨配置并列仍是冲突
+  const tie = matchProfiles([
+    { name: 'wild-a', models: '*' },
+    { name: 'wild-b', models: '*' },
+  ], 'p', 'm')
+  assert.equal(tie.hits.length, 2)
+  assert.equal(tie.conflict, true)
+  // 同一配置内通配与更精确令牌并存不自造冲突
+  const mixed = matchProfiles([{ name: 'both', models: '* provider p/m' }], 'p', 'm')
+  assert.equal(mixed.hits.length, 1)
+  assert.equal(mixed.conflict, false)
+  // 残缺路由永不命中（即便有 *）
+  assert.equal(matchProfiles(profiles, '', 'model-x').hits.length, 0)
+  assert.equal(matchProfiles(profiles, 'provider', '').hits.length, 0)
+  // models 留空永不命中（通配也救不了）
+  assert.equal(matchProfiles([{ name: 'empty', models: '' }], 'p', 'm').hits.length, 0)
+})
+
+test('0.6.3 state：resolveProfileForSession 命中/冲突/未命中 + eff 助手 profile 优先未填跟随全局', () => {
+  const single = { name: 'solo', models: 'p/m', tier: 'forbid', guidedCompaction: true, guidedKeepRounds: 5 }
+  const state1 = {}
+  const r1 = resolveProfileForSession(state1, [single], 'P', 'M')
+  assert.equal(r1.conflict, false)
+  assert.equal(state1.profile.name, 'solo')
+  assert.deepEqual(state1.profile.models, ['p/m'])
+  assert.deepEqual(state1.profile.settings, { tier: 'forbid', guidedCompaction: true, guidedKeepRounds: 5 })
+  assert.equal(state1.profileConflict, false)
+  assert.ok(Number.isFinite(state1.profileResolvedAt))
+  const state2 = {}
+  const r2 = resolveProfileForSession(state2, [single, { name: 'other', models: 'p/m' }], 'p', 'm')
+  assert.equal(r2.conflict, true)
+  assert.equal(state2.profile, null)
+  assert.equal(state2.profileConflict, true)
+  assert.ok(Number.isFinite(state2.profileResolvedAt))
+  const state3 = {}
+  const r3 = resolveProfileForSession(state3, [single], 'p', 'other')
+  assert.equal(r3.conflict, false)
+  assert.equal(state3.profile, null)
+  assert.equal(state3.profileConflict, false)
+  assert.ok(Number.isFinite(state3.profileResolvedAt))
+  // 会话有效配置助手：profile 已填优先，未填跟随全局 readValue
+  const config = makeConfig({ tier: 'manual', spareOverflow: false, guidedCompaction: false, guidedKeepRounds: 2 })
+  assert.equal(effTierOf(state1, config), 'forbid')
+  assert.equal(effTierOf(state3, config), 'manual')
+  assert.equal(effBoolOf(state1, config, 'guidedCompaction'), true)
+  assert.equal(effBoolOf(state1, config, 'spareOverflow'), false)
+  assert.equal(effBoolOf(state3, config, 'guidedCompaction'), false)
+  assert.equal(effNumberOf(state1, config, 'guidedKeepRounds'), 5)
+  assert.equal(effNumberOf(state3, config, 'guidedKeepRounds'), 2)
+})
+
+test('0.6.3 profiles：主会话 pre-step 解析唯一命中并只覆盖已填字段（档位/guided/guidedKeepRounds/promptBar/state.json）', async () => {
+  const profiles = [{
+    name: 'main-forbid', models: 'test-provider/test-model', tier: 'forbid', promptBar: false,
+    guidedCompaction: true, guidedKeepRounds: 2, spareOverflow: true, overflowTakeover: true,
+  }]
+  const h = mockHarness({
+    tier: 'manual', tokens: 95000, surfaceEvents: twoTurnSurface(), profiles,
+    guidedCompaction: false, guidedKeepRounds: 1, promptBar: true, overflowTakeover: false,
+  })
+  const state = sessionStates.get(h.sid)
+  assert.equal(state.profile?.name, 'main-forbid')
+  assert.equal(state.profileConflict, false)
+  const resolved = traceEvents(h.traceStart).find(e => e.ev === 'profile-resolved' && e.sessionId === h.sid)
+  assert.ok(resolved)
+  assert.equal(resolved.name, 'main-forbid')
+  assert.equal(resolved.via, 'pre-step')
+  const before = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=1` })
+  assert.equal(before.json.profile, 'main-forbid')
+  assert.equal(before.json.profileConflict, false)
+  assert.equal(before.json.subagentExempt, true, 'state.json 顶层暴露子代理豁免')
+  assert.equal(Array.isArray(before.json.profiles), true)
+  assert.deepEqual(before.json.profiles, parseProfiles(profiles), 'state.json 顶层暴露 normalized profiles')
+  assert.equal(before.json.promptBar, false, 'promptBar 读 profile 覆盖')
+  assert.equal(before.json.guide.enabled, true, 'guidedCompaction 读 profile 覆盖')
+  assert.equal(before.json.guide.subagentCompactTool, true, '未填子项跟随全局默认开')
+  assert.equal(before.json.overflowTakeover.enabled, true, 'overflowTakeover 读 profile 覆盖')
+  assert.equal(before.json.tier, 'forbid', '仪表档位读 profile 覆盖')
+  assert.equal(before.json.globalTier, 'manual', 'globalTier 仍是全局值')
+  await preStep(h, 1)
+  assert.equal(await attemptPressure(h), null)
+  assert.ok(traceEvents(h.traceStart).some(e => e.ev === 'compaction-blocked' && e.sessionId === h.sid && e.why === 'forbid'), 'profile 档位 forbid 生效')
+  const input = twoTurnInput()
+  await h.engine.summarize(input, h.agent, new AbortController().signal)
+  assert.notEqual(h.engine.summarizeCalls[0].input, input, 'profile guidedCompaction 开启 → 摘要注入')
+  const guide = JSON.stringify(h.engine.summarizeCalls[0].input.messages)
+  assert.match(guide, /COMPACTION GUIDANCE/)
+  assert.match(guide, /latest request/)
+  const injected = traceEvents(h.traceStart).find(e => e.ev === 'guide-summary-inject' && e.sessionId === h.sid)
+  assert.equal(injected?.rounds, 2, 'guidedKeepRounds 读 profile 覆盖（2 轮）')
+})
+
+test('0.6.3 profiles：无命中回退全局；多命中冲突回退原生（decide 放行/摘要不注入/不接管），trace 与 state.json 可见', async () => {
+  // 无命中 → 回退全局
+  const miss = mockHarness({
+    tier: 'manual', tokens: 95000, surfaceEvents: twoTurnSurface(), guidedCompaction: true,
+    profiles: [{ name: 'other', models: 'other/model', tier: 'forbid', guidedCompaction: false }],
+  })
+  assert.equal(sessionStates.get(miss.sid).profile, null)
+  assert.equal(sessionStates.get(miss.sid).profileConflict, false)
+  assert.equal(traceEvents(miss.traceStart).some(e => e.ev === 'profile-resolved' && e.sessionId === miss.sid), false)
+  const missState = await callRoute(miss, '/refuse-compaction/state.json', { query: `sessionId=${miss.sid}&turn=1` })
+  assert.equal(missState.json.profile, null)
+  assert.equal(missState.json.profileConflict, false)
+  await preStep(miss, 1)
+  assert.equal(await attemptPressure(miss), null)
+  assert.ok(traceEvents(miss.traceStart).some(e => e.ev === 'compaction-blocked' && e.sessionId === miss.sid && e.why === 'manual-ask'), '无命中回退全局 manual 档')
+  const missInput = twoTurnInput()
+  await miss.engine.summarize(missInput, miss.agent, new AbortController().signal)
+  assert.match(JSON.stringify(miss.engine.summarizeCalls[0].input.messages), /COMPACTION GUIDANCE/, '无命中回退全局 guided')
+  // 多命中 → 冲突回退原生
+  const conflictProfiles = [
+    { name: 'alpha', models: 'test-provider/test-model', tier: 'forbid' },
+    { name: 'beta', models: 'TEST-PROVIDER/TEST-MODEL', tier: 'manual' },
+  ]
+  const h = mockHarness({
+    tier: 'forbid', tokens: 99000, surfaceEvents: twoTurnSurface(), guidedCompaction: true,
+    overflowTakeover: true, spareOverflow: false, profiles: conflictProfiles,
+  })
+  const state = sessionStates.get(h.sid)
+  assert.equal(state.profile, null)
+  assert.equal(state.profileConflict, true)
+  const conflictEv = traceEvents(h.traceStart).find(e => e.ev === 'profile-conflict' && e.sessionId === h.sid)
+  assert.ok(conflictEv)
+  assert.deepEqual(conflictEv.names, ['alpha', 'beta'])
+  const st = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=1` })
+  assert.equal(st.json.profile, null)
+  assert.equal(st.json.profileConflict, true)
+  await preStep(h, 1)
+  // decide 直接放行：原生压缩被调用、无拦截/接管/提示条事件
+  const beforePressure = h.engine.pressureCalls.length
+  await attemptPressure(h)
+  assert.equal(h.engine.pressureCalls.length, beforePressure + 1, '冲突会话压力检查直接走原生')
+  await attemptOverflow(h)
+  const evs = traceEvents(h.traceStart).filter(e => e.sessionId === h.sid)
+  assert.equal(evs.some(e => e.ev === 'compaction-blocked'), false, '冲突会话不记录拦截事件')
+  assert.equal(evs.some(e => e.ev === 'overflow-takeover'), false, '冲突会话不走溢出接管')
+  // 摘要不注入 guided
+  const input = twoTurnInput()
+  await h.engine.summarize(input, h.agent, new AbortController().signal)
+  assert.equal(h.engine.summarizeCalls[0].input, input, '冲突会话摘要原样委托原生')
+  assert.equal(traceEvents(h.traceStart).some(e => e.ev === 'guide-summary-inject' && e.sessionId === h.sid), false)
+  // /compact-sp 同样停用
+  const res = await compactSpOf(h).handler({ agent: h.agent, signal: new AbortController().signal, rawInput: '保留' })
+  assert.equal(res.kind, 'error')
+  assert.match(res.text, /冲突/)
+  // 冲突期间工具不注册（压缩控制全部停用）
+  const conflictSub = subagentHarness({ guidedCompaction: true, profiles: conflictProfiles })
+  assert.equal(conflictSub.toolRegistrations.some(r => r.def.name === 'compact_subagent'), false, '冲突父会话不注册 compact_subagent')
+})
+
+test('0.6.3 profiles：会话内不重解析（配置改动只影响新对话/重载）；挂载时对已知会话重解析', async () => {
+  const h1 = mockHarness({ profiles: [{ name: 'first', models: 'test-provider/test-model', tier: 'off' }] })
+  assert.equal(sessionStates.get(h1.sid).profile?.name, 'first')
+  const resolvedAt = sessionStates.get(h1.sid).profileResolvedAt
+  // 运行中改 profiles：同一会话的 pre-step 不重解析
+  h1.config.profiles = cell([{ name: 'second', models: 'test-provider/test-model', tier: 'forbid' }])
+  await preStep(h1, 1)
+  assert.equal(sessionStates.get(h1.sid).profile?.name, 'first', '会话内不重解析')
+  assert.equal(sessionStates.get(h1.sid).profileResolvedAt, resolvedAt)
+  assert.equal(traceEvents(h1.traceStart).some(e => e.ev === 'profile-resolved' && e.name === 'second'), false)
+  // 新对话按新配置解析
+  const h2 = mockHarness({ profiles: [{ name: 'second', models: 'test-provider/test-model', tier: 'forbid' }] })
+  assert.equal(sessionStates.get(h2.sid).profile?.name, 'second')
+  // 插件挂载（热重载/重启）对已知会话重解析：h2 的 apply 挂载会重解析 sessionAgents 里的 h1 会话
+  const mountResolved = traceEvents(h2.traceStart).find(e => e.ev === 'profile-resolved' && e.sessionId === h1.sid)
+  assert.ok(mountResolved, '挂载重解析已知会话')
+  assert.equal(mountResolved.name, 'second')
+  assert.equal(mountResolved.via, 'mount')
+  assert.equal(sessionStates.get(h1.sid).profile?.name, 'second', '挂载后旧会话快照按当前配置重解析')
+})
+
+test('0.6.3 profiles：agent/created 路由未就绪时不落空结果，首个 pre-step 兜底解析', async () => {
+  const h = mockHarness({ profiles: [], guidedCompaction: false })
+  h.config.profiles = cell([{ name: 'late', models: 'test-provider/test-model', tier: 'forbid' }])
+  sessionCounter += 1
+  const sid = `fallback-${sessionCounter}`
+  let routeReady = false
+  const eventLog = new Map()
+  const session = {
+    id: sid,
+    header: { id: sid },
+    seq: 0,
+    requestHeader: () => (routeReady ? { config: { provider: 'test-provider', model: 'test-model' } } : {}),
+    requestContext: () => ({ provider: 'test-provider', model: 'test-model', contextWindow: 100000 }),
+    append() { return [] },
+    surface: { nodes: [], replaceGeneration: 0, contentGeneration: 1 },
+    eventAt: (seq) => eventLog.get(seq),
+    toolHistory: () => undefined,
+  }
+  const agent = {
+    session,
+    inbox: { nextTurn: [], nextStep: [] },
+    options: {},
+    model: { current: () => { if (!routeReady) throw new Error('route not ready'); return { provider: 'test-provider', model: 'test-model' } } },
+    status: 'idle',
+    steers: [],
+    injects: [],
+    followups: [],
+    steer(message) { agent.steers.push(message) },
+    inject(message) { agent.injects.push(message) },
+    followup(message) { agent.followups.push(message) },
+    ctx: { tools: { register() { return () => {} } } },
+  }
+  h.listeners['agent/created']({ agent })
+  assert.equal(sessionStates.get(sid).profileResolvedAt, undefined, '路由未就绪：不把空路由当成已解析')
+  assert.equal(traceEvents(h.traceStart).some(e => e.ev === 'profile-resolved' && e.sessionId === sid), false)
+  routeReady = true
+  await h.listeners['agent/pre-step'](
+    { agent, messages: [], turn: 0, step: 0, signal: new AbortController().signal },
+    () => ({ kind: 'enter' }),
+  )
+  assert.equal(sessionStates.get(sid).profile?.name, 'late', '首个可解析 pre-step 兜底命中')
+  const ev = traceEvents(h.traceStart).find(e => e.ev === 'profile-resolved' && e.sessionId === sid)
+  assert.ok(ev)
+  assert.equal(ev.via, 'pre-step')
+})
+
+test('0.6.3 子代理豁免（默认开）：子代理 decide 放行/摘要不注入 guided/无拦截事件；父侧 compact_subagent 仍注入意图；subagent/end 后登记行仍命中', async () => {
+  const h = subagentHarness({
+    tier: 'forbid', tokens: 95000, childTokens: 95000,
+    guidedCompaction: true, childSurfaceEvents: childThreeTurnSurface(), childStatus: 'running',
+  })
+  await preStep(h, 1)
+  assert.equal(sessionStates.get(h.childSid)?.profile ?? undefined, undefined, '豁免开时子代理不参与 profiles 解析')
+  assert.equal(isSubagentSession(h.childSid), true)
+  assert.ok(traceEvents(h.traceStart).some(e => e.ev === 'subagent-exempt' && e.sessionId === h.childSid), 'trace 记录 subagent-exempt')
+  assert.equal(traceEvents(h.traceStart).some(e => e.ev === 'profile-resolved' && e.sessionId === h.childSid), false)
+  // 子代理自动压力压缩：直接放行到原生，不拦截
+  const beforePressure = h.engine.pressureCalls.length
+  await h.engine.compactIfNeeded(h.child, 'pressure', new AbortController().signal)
+  assert.equal(h.engine.pressureCalls.length, beforePressure + 1, '豁免开：子代理压力压缩直接走原生')
+  assert.equal(traceEvents(h.traceStart).find(e => e.ev === 'compaction-blocked' && e.sessionId === h.childSid), undefined, '豁免开：子代理无拦截事件/提示条残留')
+  // 子代理摘要：不注入 guided（即便全局 guidedCompaction 开）
+  const plain = { messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'child history' }] }] }
+  await h.engine.summarize(plain, h.child, new AbortController().signal)
+  assert.equal(h.engine.summarizeCalls[0].input, plain, '豁免开：子代理摘要原样委托原生')
+  assert.equal(traceEvents(h.traceStart).some(e => e.ev === 'guide-summary-inject' && e.sessionId === h.childSid), false)
+  // 父侧 compact_subagent 不受影响：仍注册且意图注入摘要
+  const tool = toolOf(h)
+  h.child.status = 'idle'
+  const compressed = await tool.def.execute({ agent: 'worker', intent: '保留子代理关键结论' }, { agent: h.agent, signal: new AbortController().signal })
+  assert.equal(compressed.outcome, 'compacted')
+  const lastSummary = h.engine.summarizeCalls.at(-1)
+  assert.match(JSON.stringify(lastSummary.input.messages), /保留子代理关键结论/, '父侧 compact_subagent 意图仍注入子代理摘要')
+  assert.ok(traceEvents(h.traceStart).some(e => e.ev === 'guide-summary-inject' && e.sessionId === h.childSid), '父侧意图注入有 trace')
+  // subagent/end 后登记行保留（status idle）→ 仍命中子代理会话
+  await h.listeners['subagent/end']({ id: h.childSid, parentSessionId: h.sid, provider: 'spawn', local: true, stopReason: 'completed' })
+  assert.equal(isSubagentSession(h.childSid), true, 'subagent/end 后登记行保留，仍命中')
+  assert.equal(subagentRegistry.get(h.childSid)?.status, 'idle')
+  // 读数上报不受豁免影响：父代理收到子代理读数消息
+  assert.ok(h.agent.injects.some(m => /Subagent worker finished a turn/.test(m.content?.[0]?.text ?? '')), '子代理读数上报仍投给父代理')
+})
+
+test('0.6.3 子代理豁免关闭：子代理按档位被拦截、摘要按有效配置注入；不记录 subagent-exempt', async () => {
+  const h = subagentHarness({ tier: 'forbid', tokens: 95000, childTokens: 95000, guidedCompaction: true, subagentExempt: false })
+  await preStep(h, 1)
+  assert.equal(traceEvents(h.traceStart).some(e => e.ev === 'subagent-exempt' && e.sessionId === h.childSid), false)
+  const beforePressure = h.engine.pressureCalls.length
+  const blocked = await h.engine.compactIfNeeded(h.child, 'pressure', new AbortController().signal)
+  assert.equal(blocked, null)
+  assert.equal(h.engine.pressureCalls.length, beforePressure, '豁免关：子代理压力压缩被档位拦截')
+  assert.ok(traceEvents(h.traceStart).some(e => e.ev === 'compaction-blocked' && e.sessionId === h.childSid && e.why === 'forbid'))
+  const input = { messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'child history' }] }] }
+  await h.engine.summarize(input, h.child, new AbortController().signal)
+  assert.notEqual(h.engine.summarizeCalls[0].input, input, '豁免关：子代理摘要按 guidedCompaction 注入')
+  assert.match(JSON.stringify(h.engine.summarizeCalls[0].input.messages), /COMPACTION GUIDANCE/)
+})
+
+test('0.6.3 子代理 profiles：豁免关时每次 subagent/start 按自身路由解析并生效；豁免开时不参与；冲突回退原生', async () => {
+  const h = subagentHarness({
+    tier: 'manual', childTokens: 95000, guidedCompaction: false, subagentExempt: false,
+    profiles: [{
+      name: 'sub-forbid', models: 'TEST-PROVIDER/TEST-MODEL', tier: 'forbid', overflowTakeover: true, spareOverflow: false,
+      guidedCompaction: true, guidedKeepRounds: 2,
+    }],
+  })
+  const childState = sessionStates.get(h.childSid)
+  assert.equal(childState.profile?.name, 'sub-forbid')
+  assert.deepEqual(childState.profile.models, ['test-provider/test-model'])
+  const resolved = traceEvents(h.traceStart).find(e => e.ev === 'profile-resolved' && e.sessionId === h.childSid)
+  assert.ok(resolved)
+  assert.equal(resolved.via, 'subagent-start')
+  // 子代理档位/guided 读 profile 覆盖
+  await preStep(h, 1)
+  assert.equal(await h.engine.compactIfNeeded(h.child, 'pressure', new AbortController().signal), null)
+  assert.ok(traceEvents(h.traceStart).some(e => e.ev === 'compaction-blocked' && e.sessionId === h.childSid && e.why === 'forbid'))
+  const input = { messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'child history' }] }] }
+  await h.engine.summarize(input, h.child, new AbortController().signal)
+  assert.match(JSON.stringify(h.engine.summarizeCalls[0].input.messages), /COMPACTION GUIDANCE/, 'profile guidedCompaction 覆盖全局关')
+  // 每次运行重新解析：改 profiles 后新的 subagent/start 按新配置解析
+  h.config.profiles = cell([{ name: 'sub-next', models: 'test-provider/test-model', tier: 'off' }])
+  await h.listeners['subagent/start']({ id: h.childSid, parentSessionId: h.sid, provider: 'spawn', local: true })
+  assert.equal(sessionStates.get(h.childSid).profile?.name, 'sub-next', '每次子代理运行重新解析')
+  // 豁免开：subagent/start 不参与 profiles，只记 subagent-exempt
+  const on = subagentHarness({
+    tier: 'forbid', childTokens: 95000, guidedCompaction: false, subagentExempt: true,
+    profiles: [{ name: 'never-applied', models: 'test-provider/test-model', tier: 'forbid' }],
+  })
+  assert.equal(sessionStates.get(on.childSid)?.profile ?? undefined, undefined)
+  assert.equal(traceEvents(on.traceStart).some(e => e.ev === 'profile-resolved' && e.sessionId === on.childSid), false)
+  assert.ok(traceEvents(on.traceStart).some(e => e.ev === 'subagent-exempt' && e.sessionId === on.childSid))
+  // 冲突：子代理 profileConflict → decide 放行、摘要不注入
+  const conflict = subagentHarness({
+    tier: 'forbid', childTokens: 95000, guidedCompaction: true, subagentExempt: false,
+    profiles: [
+      { name: 'c-one', models: 'test-provider/test-model', tier: 'forbid' },
+      { name: 'c-two', models: 'test-provider/test-model', tier: 'manual' },
+    ],
+  })
+  assert.equal(sessionStates.get(conflict.childSid).profileConflict, true)
+  assert.ok(traceEvents(conflict.traceStart).some(e => e.ev === 'profile-conflict' && e.sessionId === conflict.childSid && e.names.includes('c-one')))
+  const cInput = { messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'child history' }] }] }
+  await conflict.engine.summarize(cInput, conflict.child, new AbortController().signal)
+  assert.equal(conflict.engine.summarizeCalls[0].input, cInput, '冲突子代理摘要不注入')
+  const before = conflict.engine.pressureCalls.length
+  await preStep(conflict, 1)
+  await conflict.engine.compactIfNeeded(conflict.child, 'pressure', new AbortController().signal)
+  assert.equal(conflict.engine.pressureCalls.length, before + 1, '冲突子代理决定放行原生')
+  // 豁免重新开启：下一次 subagent/start 清掉旧冲突快照（不参与 profiles，也不压住父侧意图）
+  conflict.config.subagentExempt = cell(true)
+  await conflict.listeners['subagent/start']({ id: conflict.childSid, parentSessionId: conflict.sid, provider: 'spawn', local: true })
+  assert.equal(sessionStates.get(conflict.childSid).profile, null, '豁免开清掉旧 profile 快照')
+  assert.equal(sessionStates.get(conflict.childSid).profileConflict, false, '豁免开清掉旧冲突')
+  assert.ok(traceEvents(conflict.traceStart).some(e => e.ev === 'subagent-exempt' && e.sessionId === conflict.childSid))
+})
+
+test('0.6.3 profiles 覆盖工具门控与 state.json：self 工具/never 旁路/compact_subagent/promptBar//compact-sp 文案', async () => {
+  // 全局 guided 关 + profile 开：self 工具注册；never 策略下按 profile selfCompactNeverAutoApprove 旁路审批
+  const approval = makeApprovalMock({ policy: 'never' })
+  const h = selfHarness({
+    guidedCompaction: false,
+    profiles: [{
+      name: 'main-self', models: 'test-provider/test-model', guidedCompaction: true,
+      selfCompactNeverAutoApprove: true, selfCompactTool: true, promptBar: false,
+      tier: 'manual', overflowTakeover: true, spareOverflow: false,
+    }],
+    approval,
+  })
+  const record = selfToolOf(h)
+  const value = await record.def.execute({ intent: '重点保留 profile 配置' }, { agent: h.agent, signal: new AbortController().signal })
+  assert.equal(value.outcome, 'compacted')
+  assert.equal(approval.requests.length, 0, 'profile selfCompactNeverAutoApprove 开启 → never 策略走插件旁路')
+  assert.ok(h.session.appends.some(e => e.type === 'approval/asked'))
+  assert.ok(h.session.appends.some(e => e.type === 'approval/decided'))
+  const st = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=1` })
+  assert.equal(st.json.promptBar, false, 'state.json promptBar 读 profile')
+  assert.equal(st.json.guide.enabled, true)
+  assert.equal(st.json.guide.selfCompactNeverAutoApprove, true)
+  assert.equal(st.json.profile, 'main-self')
+  // profile selfCompactTool=false 覆盖全局 true → 不注册
+  const off = selfHarness({
+    guidedCompaction: true,
+    profiles: [{ name: 'no-self', models: 'test-provider/test-model', selfCompactTool: false }],
+    approval: makeApprovalMock(),
+  })
+  assert.equal(off.toolRegistrations.some(r => r.def.name === 'request_special_compaction'), false, 'profile selfCompactTool=false 不注册')
+  // /compact-sp 门控读会话有效 guided（全局关、profile 开），文案里的轮数读 profile guidedKeepRounds
+  const cmdH = mockHarness({
+    tier: 'manual', guidedCompaction: false, guidedKeepRounds: 1, surfaceEvents: twoTurnSurface(),
+    profiles: [{ name: 'cmd', models: 'test-provider/test-model', guidedCompaction: true, guidedKeepRounds: 3 }],
+  })
+  const cmd = await compactSpOf(cmdH).handler({ agent: cmdH.agent, signal: new AbortController().signal, rawInput: '保留命令意图' })
+  assert.equal(cmd.kind, 'success')
+  assert.match(cmd.text, /3 轮参考/, '/compact-sp 文案读 profile guidedKeepRounds')
+  assert.equal(cmdH.engine.nowCalls.length, 1)
+  // compact_subagent 注册门控读父会话有效值：全局 guided 关 + profile 开
+  const subOn = subagentHarness({
+    guidedCompaction: false, profiles: [{ name: 'parent-guided', models: 'test-provider/test-model', guidedCompaction: true }],
+  })
+  assert.ok(subOn.toolRegistrations.some(r => r.def.name === 'compact_subagent'), 'profile guidedCompaction=true 才注册')
+  const subOff = subagentHarness({
+    guidedCompaction: true, profiles: [{ name: 'parent-tool-off', models: 'test-provider/test-model', subagentCompactTool: false }],
+  })
+  assert.equal(subOff.toolRegistrations.some(r => r.def.name === 'compact_subagent'), false, 'profile subagentCompactTool=false 不注册')
+})
+
+test('0.6.3/0.6.4 profiles 覆盖上下文感知仪表读数（档位/溢出接管/spareOverflow），contextAware 未填跟随全局', async () => {
+  const h = mockHarness({
+    contextAware: true, contextAwareModels: '*', tokens: 72000, contextWindow: 100000,
+    tier: 'off', overflowTakeover: false, spareOverflow: false,
+    profiles: [{ name: 'ctx', models: 'test-provider/test-model', tier: 'forbid', overflowTakeover: true, spareOverflow: false }],
+  })
+  h.listeners['agent/created']({ agent: h.agent })
+  const toolRecord = h.toolRegistrations.find(r => r.def.name === 'context_headroom')
+  assert.ok(toolRecord, 'context_headroom 工具已注册（contextAware 保持全局）')
+  const value = await toolRecord.def.execute({}, { agent: h.agent, signal: new AbortController().signal })
+  assert.equal(value.tier, 'forbid', '仪表档位读 profile 覆盖')
+  assert.equal(value.takeoverEnabled, true, '溢出接管读 profile 覆盖')
+  assert.equal(value.takeoverBlockedByTier, true, 'forbid + spareOverflow=false → 拦截提示')
+})
+
+test('0.6.3 子代理豁免关闭：父侧 compact_subagent 与读数上报同样不受影响', async () => {
+  const h = subagentHarness({
+    subagentExempt: false, guidedCompaction: true, tier: 'forbid', childTokens: 72000, childStatus: 'idle',
+    childSurfaceEvents: childThreeTurnSurface(),
+  })
+  const tool = toolOf(h)
+  const value = await tool.def.execute({ agent: 'worker', intent: '豁免关闭时保留接口结论' }, { agent: h.agent, signal: new AbortController().signal })
+  assert.equal(value.outcome, 'compacted')
+  assert.match(JSON.stringify(h.engine.summarizeCalls.at(-1).input.messages), /豁免关闭时保留接口结论/, '豁免关：父侧意图仍注入')
+  await h.listeners['subagent/end']({ id: h.childSid, parentSessionId: h.sid, provider: 'spawn', local: true, stopReason: 'completed' })
+  assert.ok(h.agent.injects.some(m => /Subagent worker finished a turn/.test(m.content?.[0]?.text ?? '')), '豁免关：读数上报仍投给父代理')
+})
+
+test('0.6.3 profiles 覆盖引擎决策：spareOverflow 放行 forbid 溢出、overflowTakeover 按 profile 开启', async () => {
+  // profile tier=forbid + spareOverflow=true（全局 false）→ 溢出恢复放行原生
+  const native = { native: true }
+  const spilled = mockHarness({
+    tier: 'off', spareOverflow: false, tokens: 95000, profiles: [
+      { name: 'spare', models: 'test-provider/test-model', tier: 'forbid', spareOverflow: true },
+    ],
+    engine: makeEngine({ result: native }),
+  })
+  await preStep(spilled, 1)
+  assert.deepEqual(await attemptOverflow(spilled), native, 'profile spareOverflow 放行 forbid 档的溢出恢复')
+  assert.equal(traceEvents(spilled.traceStart).some(e => e.ev === 'compaction-blocked' && e.sessionId === spilled.sid), false)
+  // 对照：同样 profile tier=forbid 但 spareOverflow=false → 拦截
+  const blocked = mockHarness({
+    tier: 'off', spareOverflow: false, tokens: 95000, profiles: [
+      { name: 'no-spare', models: 'test-provider/test-model', tier: 'forbid', spareOverflow: false },
+    ],
+  })
+  await preStep(blocked, 1)
+  assert.equal(await attemptOverflow(blocked), null)
+  assert.ok(traceEvents(blocked.traceStart).some(e => e.ev === 'compaction-blocked' && e.sessionId === blocked.sid && e.why === 'forbid-overflow'))
+  // profile overflowTakeover=true（全局 false）→ 压力路径进入接管判定（mock 引擎无 nodes → infeasible 回落原生）
+  const takeover = mockHarness({
+    tier: 'off', overflowTakeover: false, tokens: 96000, profiles: [
+      { name: 'takeover', models: 'test-provider/test-model', overflowTakeover: true },
+    ],
+  })
+  await preStep(takeover, 1)
+  const beforePressure = takeover.engine.pressureCalls.length
+  await attemptPressure(takeover)
+  assert.equal(takeover.engine.pressureCalls.length, beforePressure + 1, '接管不可行 → 回落原生压力压缩')
+  const infeasible = traceEvents(takeover.traceStart).find(e => e.ev === 'overflow-takeover-infeasible' && e.sessionId === takeover.sid)
+  assert.ok(infeasible, 'profile overflowTakeover=true 进入接管判定')
+  assert.equal(infeasible.tier, 'off')
+  // 对照：全局 overflowTakeover=false 且 profile 未覆盖 → off 档压力直接放行，不进入接管判定
+  const plain = mockHarness({ tier: 'off', overflowTakeover: false, tokens: 96000, profiles: [] })
+  await preStep(plain, 1)
+  await attemptPressure(plain)
+  assert.equal(traceEvents(plain.traceStart).some(e => e.ev === 'overflow-takeover-infeasible' && e.sessionId === plain.sid), false)
+})
+
+/* -------------------------------------------------------------------------- */
+/* 21. 0.6.4：配置范围扩展（全部 volatile 可覆盖）/ 会话有效开关语义（Q-A/Q-B）     */
+/* -------------------------------------------------------------------------- */
+
+test('0.6.4 配置：profiles 元素 schema 枚举全部 24 个可覆盖键（扁平），PROFILE_SETTING_KEYS 与 volatile 全集一致；三 Models 字段保留为 deprecated 占位', () => {
+  const OVERRIDABLE = [
+    'tier', 'promptBar', 'spareOverflow', 'overflowTakeover', 'guidedCompaction', 'guidedKeepRounds',
+    'subagentCompactTool', 'selfCompactNeverAutoApprove', 'selfCompactTool',
+    'autoResume', 'autoResumeMax', 'autoResumeMinTail',
+    'warmup', 'warmupIdleMs', 'warmupAwaitMaxMs',
+    'contextAware', 'contextAwareTool', 'contextAwareNote',
+    'finalDefense', 'finalDefensePercent', 'finalDefenseTokens', 'finalDefenseNote',
+    'outputGuard', 'revealAhead',
+  ]
+  // 1) PROFILE_SETTING_KEYS = 24 键，与顶层 volatile 全集减去排除项一致
+  const volatileKeys = Object.keys(Config.dict).filter(key => Config.dict[key]?.meta?.volatile === true)
+  const excluded = ['profiles', 'subagentExempt', 'warmupModels', 'contextAwareModels', 'finalDefenseModels']
+  assert.equal(volatileKeys.length, 29, '顶层 volatile 键共 29 个')
+  assert.deepEqual([...PROFILE_SETTING_KEYS].sort(), [...volatileKeys].filter(k => !excluded.includes(k)).sort(), 'PROFILE_SETTING_KEYS = 全部 volatile 键 - 排除项')
+  assert.equal(PROFILE_SETTING_KEYS.length, 24)
+  for (const key of OVERRIDABLE) assert.ok(PROFILE_SETTING_KEYS.includes(key), 'PROFILE_SETTING_KEYS 含 ' + key)
+  // 2) 元素 schema 显式枚举 name/models + 24 键（否则设置页写回被 schema 拒）
+  const elementFields = Object.keys(Config.dict.profiles.inner.dict)
+  assert.deepEqual(elementFields.slice(0, 2), ['name', 'models'])
+  assert.deepEqual([...elementFields.slice(2)].sort(), [...OVERRIDABLE].sort(), 'profiles 元素字段 = name/models + 24 个可覆盖键')
+  for (const key of excluded) assert.equal(elementFields.includes(key), false, key + ' 不在 profiles 元素 schema 里')
+  // 3) 写回往返：24 键全部保留原值；未填键不落默认值
+  const values = {
+    tier: 'forbid', promptBar: false, spareOverflow: true, overflowTakeover: true, guidedCompaction: true, guidedKeepRounds: 4,
+    subagentCompactTool: false, selfCompactNeverAutoApprove: true, selfCompactTool: false,
+    autoResume: 'recover', autoResumeMax: 5, autoResumeMinTail: 1234,
+    warmup: true, warmupIdleMs: 1500, warmupAwaitMaxMs: 15000,
+    contextAware: true, contextAwareTool: false, contextAwareNote: 'note {remaining}',
+    finalDefense: true, finalDefensePercent: 12, finalDefenseTokens: 4321, finalDefenseNote: 'defense {remaining}',
+    outputGuard: 'off', revealAhead: 0.55,
+  }
+  assert.equal(Object.keys(values).length, 24)
+  const cfg = Config({ profiles: [{ name: 'all', models: 'provider/model', ...values }] })
+  const raw = cfg.profiles.get()
+  assert.equal(raw.length, 1)
+  assert.deepEqual(raw[0], { name: 'all', models: 'provider/model', ...values }, '24 个键经 schema 写回/校验全部保留')
+  const partial = Config({ profiles: [{ name: 'p', models: 'p/m', autoResume: 'continue' }] }).profiles.get()
+  assert.equal(Object.prototype.hasOwnProperty.call(partial[0], 'warmup'), false, '未填字段不落默认值')
+  assert.equal(Object.prototype.hasOwnProperty.call(partial[0], 'autoResumeMax'), false)
+  // 4) parseProfiles 只保留 24 键里已填的（扁平）；未填不出现、未知键/排除键被丢弃
+  const parsed = parseProfiles([{ name: 'all', models: 'provider/model', ...values, unknownKey: 'x' }])
+  assert.deepEqual(parsed[0].settings, values)
+  const parsedEx = parseProfiles([{ name: 'ex', models: 'p/m', subagentExempt: false, warmupModels: 'x', contextAwareModels: 'y', finalDefenseModels: 'z' }])
+  assert.deepEqual(parsedEx[0].settings, {}, 'subagentExempt 与三 Models 字段不可按配置覆盖')
+  // 5) 三 Models 字段仍是顶层 deprecated 占位（旧配置校验不失败），描述标注 deprecated
+  for (const key of ['warmupModels', 'contextAwareModels', 'finalDefenseModels']) {
+    assert.equal(typeof cfg[key]?.get, 'function', key + ' 仍是 volatile 活单元格')
+    const desc = String(Config.dict[key]?.meta?.description ?? '')
+    assert.match(desc, /deprecated/i, key + ' 描述注明 deprecated')
+    assert.match(desc, /不再被读取/)
+    assert.equal(Config.dict[key]?.meta?.default, '*', key + ' 默认值保留')
+  }
+  const legacy = Config({ warmupModels: 'test-provider/test-model', contextAwareModels: 'a/b', finalDefenseModels: 'c/d' })
+  assert.equal(legacy.warmupModels.get(), 'test-provider/test-model', '旧配置写三 Models 字段仍能通过校验')
+  assert.equal(legacy.finalDefenseModels.get(), 'c/d')
+  for (const key of ['warmup', 'contextAware', 'finalDefense']) {
+    const desc = String(Config.dict[key]?.meta?.description ?? '')
+    assert.match(desc, /会话有效/, key + ' 描述说明会话有效语义')
+  }
+})
+
+test('0.6.4 state：effValueOf/effBoolOf/effNumberOf 对新增可覆盖键泛型可用（扁平 profile 元素）', () => {
+  const profile = {
+    name: 'all', models: 'p/m',
+    tier: 'manual', autoResume: 'recover', autoResumeMax: 5, autoResumeMinTail: 1234,
+    outputGuard: 'off', revealAhead: 0.55, warmup: true, warmupIdleMs: 1500, warmupAwaitMaxMs: 15000,
+    contextAware: true, contextAwareTool: false, contextAwareNote: 'ctx {remaining}',
+    finalDefense: true, finalDefensePercent: 12, finalDefenseTokens: 4321, finalDefenseNote: 'def {remaining}',
+  }
+  const state = {}
+  const resolved = resolveProfileForSession(state, [profile], 'P', 'M')
+  assert.equal(resolved.conflict, false)
+  assert.equal(state.profile.settings.autoResume, 'recover')
+  assert.equal(state.profile.settings.warmupIdleMs, 1500)
+  const config = makeConfig({ autoResume: 'off', outputGuard: 'auto', revealAhead: 0.2, warmup: false, contextAware: false, finalDefense: false, autoResumeMax: 2, autoResumeMinTail: 8192 })
+  assert.equal(effValueOf(state, config, 'autoResume'), 'recover', 'profile 已填 → 覆盖全局')
+  assert.equal(effValueOf(state, config, 'outputGuard'), 'off')
+  assert.equal(effNumberOf(state, config, 'autoResumeMax'), 5)
+  assert.equal(effNumberOf(state, config, 'warmupIdleMs'), 1500)
+  assert.equal(effBoolOf(state, config, 'warmup'), true)
+  assert.equal(effBoolOf(state, config, 'contextAwareTool'), false)
+  assert.equal(effValueOf(state, config, 'finalDefenseNote'), 'def {remaining}')
+  // 未填字段跟随全局；无 profile 也跟随全局
+  assert.equal(effValueOf(state, config, 'guidedCompaction'), false, '未填 → 全局值')
+  assert.equal(effValueOf(state, config, 'spareOverflow'), false)
+  const miss = {}
+  resolveProfileForSession(miss, [profile], 'p', 'other')
+  assert.equal(miss.profile, null)
+  assert.equal(effValueOf(miss, config, 'autoResume'), 'off', '未命中 → 全局')
+  assert.equal(effNumberOf(miss, config, 'autoResumeMax'), 2)
+  assert.equal(effValueOf(undefined, config, 'autoResume'), 'off', 'undefined state → 全局')
+  assert.equal(effBoolOf(undefined, config, 'warmup'), false)
+})
+
+test('0.6.4 autoResume：模式/上限/门槛按会话有效（配置开覆盖全局 off；配置 off 压过全局开；max/minTail 覆盖全局）', async () => {
+  // 全局 off + 命中配置 continue → 自动继续
+  const on = mockHarness({ autoResume: 'off', profiles: [{ name: 'resume-on', models: 'test-provider/test-model', autoResume: 'continue' }] })
+  await fireTurnEnd(on, 1)
+  assert.equal(on.agent.followups.length, 1, '命中配置 autoResume=continue 覆盖全局 off')
+  assert.equal(traceEvents(on.traceStart).find(e => e.ev === 'resume-fire')?.mode, 'continue')
+  // 全局 continue + 命中配置 off → 不动作（Q-A）
+  const off = mockHarness({ autoResume: 'continue', profiles: [{ name: 'resume-off', models: 'test-provider/test-model', autoResume: 'off' }] })
+  await fireTurnEnd(off, 1)
+  assert.equal(off.agent.followups.length, 0, '配置显式 off 压过全局 continue')
+  assert.equal(traceEvents(off.traceStart).filter(e => e.ev === 'resume-fire').length, 0)
+  // 未命中配置 → 跟随全局 continue
+  const miss = mockHarness({ autoResume: 'continue', profiles: [{ name: 'resume-other', models: 'other/model', autoResume: 'off' }] })
+  await fireTurnEnd(miss, 1)
+  assert.equal(miss.agent.followups.length, 1, '未命中配置 → 跟随全局')
+  // 次数上限按配置覆盖：全局 2、配置 1 → 第 2 次就停手
+  const capped = mockHarness({
+    autoResume: 'continue', autoResumeMax: 2,
+    profiles: [{ name: 'resume-max', models: 'test-provider/test-model', autoResume: 'continue', autoResumeMax: 1 }],
+  })
+  await fireTurnEnd(capped, 1)
+  await fireTurnEnd(capped, 2)
+  assert.equal(capped.agent.followups.length, 1, 'profile autoResumeMax=1 覆盖全局 2')
+  const exhausted = traceEvents(capped.traceStart).find(e => e.ev === 'resume-exhausted')
+  assert.equal(exhausted?.max, 1)
+  // state.json resume.mode / resume.max 读会话有效值（在创建后续 harness 前查：挂载会对已知会话重解析 profile）
+  const st = await callRoute(capped, '/refuse-compaction/state.json', { query: `sessionId=${capped.sid}&turn=1` })
+  assert.equal(st.json.resume.mode, 'continue')
+  assert.equal(st.json.resume.max, 1, 'state.json resume.max 读 profile 覆盖')
+  // 门槛按配置覆盖：全局 minTail 0、配置 minTail 100000（剩余 62232 < 100000）→ recover 真的压缩
+  const compress = mockHarness({
+    autoResume: 'recover', autoResumeMinTail: 0, contextWindow: 100000, tokens: 5000, maxTokens: 32768,
+    surfaceEvents: twoTurnSurface(),
+    profiles: [{ name: 'resume-tail-on', models: 'test-provider/test-model', autoResumeMinTail: 100000 }],
+  })
+  await fireTurnEnd(compress, 2)
+  await preStep(compress, 3, [compress.agent.followups[0]])
+  assert.equal(traceEvents(compress.traceStart).find(e => e.ev === 'resume-fire')?.compress, true, 'profile autoResumeMinTail=100000 → 压缩')
+  assert.equal(compress.engine.regionCalls.length, 1)
+  // 反向：全局 minTail 100000、配置 0 → 只继续不压缩
+  const noCompress = mockHarness({
+    autoResume: 'recover', autoResumeMinTail: 100000, contextWindow: 100000, tokens: 5000, maxTokens: 32768,
+    surfaceEvents: twoTurnSurface(),
+    profiles: [{ name: 'resume-tail-off', models: 'test-provider/test-model', autoResumeMinTail: 0 }],
+  })
+  await fireTurnEnd(noCompress, 2)
+  await preStep(noCompress, 3, [noCompress.agent.followups[0]])
+  assert.equal(traceEvents(noCompress.traceStart).find(e => e.ev === 'resume-fire')?.compress, false, 'profile autoResumeMinTail=0 → 不压缩')
+  assert.equal(noCompress.engine.regionCalls.length, 0)
+})
+
+test('0.6.4 finalDefense：阈值/模板按配置覆盖（百分比/token/模板），state.json 读会话有效值', async () => {
+  // 全局：percent 5（窗口 100000 → 5000），tokens 0；profile：finalDefense=true, percent 0, tokens 8000, 自定义模板
+  const h = mockHarness({
+    tokens: 93000, contextWindow: 100000, finalDefense: false, finalDefensePercent: 5, finalDefenseTokens: 0,
+    profiles: [{
+      name: 'def-custom', models: 'test-provider/test-model', finalDefense: true,
+      finalDefensePercent: 0, finalDefenseTokens: 8000, finalDefenseNote: 'profile-defense {remaining}/{threshold}',
+    }],
+  })
+  await preStep(h, 1)
+  // 剩余 7000：若用全局阈值 5000 不触发；profile tokens 8000 → 触发
+  thinkFrames(h)
+  assert.equal(h.agent.steers.length, 1, 'profile finalDefenseTokens=8000 覆盖全局 5%/5000')
+  assert.equal(h.agent.steers[0].content[0].text, 'profile-defense 7000/8000', 'profile finalDefenseNote 模板生效')
+  const st = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=1` })
+  assert.equal(st.json.finalDefense.enabled, true)
+  assert.equal(st.json.finalDefense.percent, 0, 'state.json percent 读 profile 覆盖')
+  assert.equal(st.json.finalDefense.tokens, 8000)
+  assert.equal(st.json.finalDefense.threshold, 8000, 'state.json threshold 按 profile 阈值折算')
+  assert.equal(st.json.finalDefense.models, '*', 'state.json 保留旧 models 键（deprecated 全局值）')
+})
+
+test('0.6.4 contextAware：revealAhead / contextAwareTool / contextAwareNote / 开关按配置覆盖；state.json 读会话有效值', async () => {
+  const h = mockHarness({
+    tokens: 50000, contextWindow: 100000, contextAware: true, contextAwareTool: true, revealAhead: 0.2,
+    profiles: [{
+      name: 'ctx-custom', models: 'test-provider/test-model',
+      contextAware: true, contextAwareTool: false, contextAwareNote: 'profile-note {remaining}', revealAhead: 0.9,
+    }],
+  })
+  await flushProbe()
+  await preStep(h, 5)
+  // 全局 revealAhead 0.2：阈值 67232*0.8≈53785.6 > 50000 不注入；profile revealAhead 0.9 → 阈值 6723.2 → 注入
+  assert.equal(contextNoteOf(h), 'profile-note 50000', 'profile revealAhead/contextAwareNote 覆盖全局')
+  assert.equal(h.toolRegistrations.length, 0, 'profile contextAwareTool=false 覆盖全局 true → 不注册')
+  const st = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}&turn=1` })
+  assert.equal(st.json.contextAware.enabled, true, 'state.json contextAware.enabled 读会话有效值')
+  assert.equal(st.json.contextAware.tool, false, 'state.json contextAware.tool 读 profile 覆盖')
+  assert.equal(st.json.revealAhead, 0.9, 'state.json revealAhead 读 profile 覆盖（供客户端仪表阈值）')
+  // profile contextAware=false + 全局 true → 不注入、不注册、state.json enabled=false
+  const off = mockHarness({
+    tokens: 50000, contextAware: true,
+    profiles: [{ name: 'ctx-off2', models: 'test-provider/test-model', contextAware: false }],
+  })
+  await flushProbe()
+  await preStep(off, 5)
+  assert.equal(contextNoteOf(off), '')
+  assert.equal(off.toolRegistrations.length, 0)
+  const st2 = await callRoute(off, '/refuse-compaction/state.json', { query: `sessionId=${off.sid}&turn=1` })
+  assert.equal(st2.json.contextAware.enabled, false, 'state.json contextAware.enabled 配置关压过全局开')
+})
+
+test('0.6.4 outputGuard：开关按配置覆盖（全局 auto + 配置 off → 不压；全局 off + 配置 auto → 压），state.json enabled 读会话有效值', async () => {
+  const off = mockHarness({
+    tier: 'forbid', contextWindow: 100000, tokens: 70000, maxTokens: 32768, engineConfig: GUARD_ENGINE_CONFIG,
+    outputGuard: 'auto', profiles: [{ name: 'guard-off', models: 'test-provider/test-model', outputGuard: 'off' }],
+  })
+  const out = await fireRequest(off)
+  assert.equal(out.maxTokens, 32768, 'profile outputGuard=off 压过全局 auto → 不压')
+  assert.equal(traceEvents(off.traceStart).filter(e => e.ev === 'output-guard').length, 0)
+  const stOff = await callRoute(off, '/refuse-compaction/state.json', { query: `sessionId=${off.sid}` })
+  assert.equal(stOff.json.outputGuard.enabled, false, 'state.json outputGuard.enabled 读 profile off')
+  assert.equal(stOff.json.outputGuard.armed, false)
+  const on = mockHarness({
+    tier: 'forbid', contextWindow: 100000, tokens: 70000, maxTokens: 32768, engineConfig: GUARD_ENGINE_CONFIG,
+    outputGuard: 'off', profiles: [{ name: 'guard-on', models: 'test-provider/test-model', outputGuard: 'auto' }],
+  })
+  const out2 = await fireRequest(on)
+  assert.equal(out2.maxTokens, 100000 - 70000 - 4096, 'profile outputGuard=auto 覆盖全局 off → 压')
+  const stOn = await callRoute(on, '/refuse-compaction/state.json', { query: `sessionId=${on.sid}` })
+  assert.equal(stOn.json.outputGuard.enabled, true)
+  assert.equal(stOn.json.outputGuard.armed, true)
 })

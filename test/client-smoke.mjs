@@ -16,11 +16,13 @@ const here = path.dirname(fileURLToPath(import.meta.url))
 const source = readFileSync(path.join(here, '..', 'lib', 'client.js'), 'utf8')
 
 /** 极简 React 替身：createElement 记录调用；useState 按 initialStates 序号取值。
- *  captureSetters=true 时记录 setState 的入参（函数式更新可离线求值）。 */
-function fakeReact({ initialStates = [], captureSetters = false } = {}) {
+ *  captureSetters=true 时记录 setState 的入参（函数式更新可离线求值）。
+ *  openDrawers=[n,...]：按出现顺序把第 n 个 useState(false)（= DrawerGroup 折叠态）初始化为展开。 */
+function fakeReact({ initialStates = [], captureSetters = false, openDrawers = [] } = {}) {
   const calls = []
   const setters = []
   let stateIndex = 0
+  let falseInitIndex = 0
   const React = {
     createElement(tag, props, ...children) {
       const node = { tag, props: props ?? {}, children }
@@ -30,7 +32,10 @@ function fakeReact({ initialStates = [], captureSetters = false } = {}) {
     useState(init) {
       const i = stateIndex++
       const provided = initialStates[i]
-      const value = provided !== undefined ? provided : (typeof init === 'function' ? init() : init)
+      let value
+      if (provided !== undefined) value = provided
+      else if (init === false) value = openDrawers.includes(falseInitIndex++)
+      else value = typeof init === 'function' ? init() : init
       const cell = { calls: [] }
       setters[i] = cell
       return [value, (update) => { if (captureSetters) cell.calls.push(update) }]
@@ -45,7 +50,6 @@ function fakeReact({ initialStates = [], captureSetters = false } = {}) {
   }
   return { React, calls, setters }
 }
-
 /** 加载 client.js，返回 { exports, loadOpts, sandbox }。 */
 function loadClient(reactOptions) {
   let loadOpts
@@ -191,9 +195,14 @@ function collect(node) {
   return { ids, buttons, selects, inputs, texts: texts.join('') }
 }
 
-/** 用指定 value 覆盖 READY 渲染设置区块（功能开关 / 子项可见性测试用）。 */
-function sectionWith(valuePatch = {}) {
-  const loaded = loadClient()
+/**
+ * 用指定 value 覆盖 READY 渲染设置区块。
+ * pageOptions: { tab: 'quick' | 'custom', target: 命名配置名或 '', openDrawers: [组序号...] }
+ * 状态位约定：Section 的 useState 顺序 = bump(0) / snapshot(1) / tab(2) / target(3)。
+ */
+function sectionWith(valuePatch = {}, pageOptions = {}) {
+  const { tab = 'quick', target = '', openDrawers = [] } = pageOptions
+  const loaded = loadClient({ initialStates: [undefined, undefined, tab, target], openDrawers })
   const harness = fakeCtx()
   harness.form.getSnapshot = () => ({ ...READY, value: { ...READY.value, ...valuePatch } })
   loaded.exports.apply(harness.ctx)
@@ -201,9 +210,10 @@ function sectionWith(valuePatch = {}) {
   const found = collect(node)
   const switchFor = (key) => found.buttons.find(b => b.node.props['aria-label'] === 'refuse-compaction.' + key)
   const inputFor = (key) => found.inputs.find(i => i.label === 'refuse-compaction.' + key)
-  return { loaded, harness, found, switchFor, inputFor }
+  const selectFor = (key) => found.selects.find(s => s.props['aria-label'] === 'refuse-compaction.' + key)
+  const drawerFor = (id) => found.buttons.find(b => b.node.props['aria-controls'] === 'refuse-compaction-group-' + id)
+  return { loaded, harness, found, switchFor, inputFor, selectFor, drawerFor, node }
 }
-
 test('client 加载：id=包名，导出 apply/inject/MESSAGES/barText', () => {
   const { exports } = loadClient()
   assert.equal(typeof exports.apply, 'function')
@@ -227,78 +237,459 @@ test('apply 注册双语词典 + settings.section（order 57 紧跟 exa-distill�
   assert.equal(harness.turnTailSlot.def.inject('session-x').sessionId, 'session-x', 'session 作用域注入 sessionId')
 })
 
-test('Section 默认态：基础字段都在；压缩意图注入缺省默认开启、子项可见；其余实验功能与自动恢复默认关闭时子设置隐藏；三个下拉照旧', () => {
-  const { found } = sectionWith()
-  for (const key of [
-    'tierLabel', 'spareOverflowLabel', 'promptBarLabel', 'guidedCompactionLabel', 'revealAheadLabel',
-    'autoResumeLabel', 'outputGuardLabel', 'warmupLabel', 'contextAwareLabel', 'finalDefenseLabel',
-  ]) {
-    assert.ok(found.ids.has(`refuse-compaction.${key}`), `缺少字段 ${key}`)
-  }
-  const injection = found.buttons.find(b => b.node.props['aria-label'] === 'refuse-compaction.guidedCompactionLabel')
-  assert.ok(injection, '压缩意图注入开关存在')
-  assert.equal(injection.node.props['aria-checked'], true, '缺省默认开启')
-  for (const key of ['guidedKeepRoundsLabel', 'subagentCompactToolLabel', 'selfCompactNeverAutoApproveLabel', 'selfCompactToolLabel']) {
-    assert.ok(found.ids.has(`refuse-compaction.${key}`), `默认开启时子项 ${key} 应可见`)
-  }
-  for (const key of [
-    'autoResumeMaxLabel', 'autoResumeMinTailLabel',
-    'warmupModelsLabel', 'contextAwareModelsLabel', 'contextAwareToolLabel', 'contextAwareNoteLabel',
-    'finalDefenseModelsLabel', 'finalDefensePercentLabel', 'finalDefenseTokensLabel', 'finalDefenseNoteLabel',
-  ]) {
-    assert.equal(found.ids.has(`refuse-compaction.${key}`), false, `功能关闭时不应显示子项 ${key}`)
-  }
-  assert.equal(found.selects.length, 3, '档位 / 自动恢复 / 输出守门都是下拉选择')
-  // h('select', props, options.map(...)) 的 children 是嵌套一层的数组
-  const options = found.selects[0].children.flat(Infinity).filter(c => c && c.tag === 'option')
-  assert.deepEqual(options.map(o => o.props.value), ['off', 'temporary', 'manual', 'forbid'])
-  const resumeOptions = found.selects[1].children.flat(Infinity).filter(c => c && c.tag === 'option')
-  assert.deepEqual(resumeOptions.map(o => o.props.value), ['off', 'continue', 'recover'])
-  const guardOptions = found.selects[2].children.flat(Infinity).filter(c => c && c.tag === 'option')
-  assert.deepEqual(guardOptions.map(o => o.props.value), ['auto', 'off'])
+/* -------------------------------------------------------------------------- */
+/* 设置页 0.6.4：分页 / 快速配置 / 自定义配置折叠组 / 生效值显示                    */
+/* -------------------------------------------------------------------------- */
+
+test('设置页分页：顶部两个按钮，默认「快速配置」，点击切换写 state', () => {
+  const quick = sectionWith()
+  const quickBtn = quick.found.buttons.find(b => b.label === 'refuse-compaction.tabQuick')
+  const customBtn = quick.found.buttons.find(b => b.label === 'refuse-compaction.tabCustom')
+  assert.ok(quickBtn, '分页按钮：快速配置')
+  assert.ok(customBtn, '分页按钮：自定义配置')
+  assert.equal(quickBtn.node.props['aria-pressed'], true, '默认页签 = 快速配置')
+  assert.equal(customBtn.node.props['aria-pressed'], false)
+  // 点击写 state（Section 的 tab useState 序号 = 2）
+  const captured = loadClient({ captureSetters: true, initialStates: [undefined, undefined, 'quick', ''] })
+  const harness = fakeCtx()
+  captured.exports.apply(harness.ctx)
+  const found = collect(harness.settingsSlot.component(harness.settingsSlot.def.inject()))
+  found.buttons.find(b => b.label === 'refuse-compaction.tabCustom').node.props.onClick()
+  assert.equal(captured.setters[2].calls.at(-1), 'custom', '点击自定义 → setTab(custom)')
+  found.buttons.find(b => b.label === 'refuse-compaction.tabQuick').node.props.onClick()
+  assert.equal(captured.setters[2].calls.at(-1), 'quick', '点击快速 → setTab(quick)')
+  // 自定义页 tab 下：按钮高亮翻转，快速页内容消失
+  const custom = sectionWith({}, { tab: 'custom' })
+  assert.equal(custom.found.buttons.find(b => b.label === 'refuse-compaction.tabCustom').node.props['aria-pressed'], true)
+  assert.equal(custom.found.ids.has('refuse-compaction.subagentExemptLabel'), false, '自定义页不显示 subagentExempt')
+  assert.equal(custom.found.ids.has('refuse-compaction.profilesLabel'), false, '自定义页不显示配置编辑器')
 })
 
-test('Section 交互：下拉改档写 form.set(tier)；开关切换写 form.set', () => {
+test('快速配置页：subagentExempt 在最上方独立显示（默认开、切换写回）；提醒句与多配置编辑器；其余设置项不在此页', () => {
+  const s = sectionWith()
+  const exempt = s.switchFor('subagentExemptLabel')
+  assert.ok(exempt, '子代理豁免开关存在')
+  assert.equal(exempt.node.props['aria-checked'], true, '缺省默认开启（仅字面 false 关闭）')
+  exempt.node.props.onClick()
+  assert.deepEqual(s.harness.setCalls.at(-1), ['subagentExempt', false], '点击开启态写回 false')
+  const off = sectionWith({ subagentExempt: false })
+  const swOff = off.switchFor('subagentExemptLabel')
+  assert.ok(swOff, '显式 false 时开关仍显示')
+  assert.equal(swOff.node.props['aria-checked'], false, '显式 false → 关闭态')
+  swOff.node.props.onClick()
+  assert.deepEqual(off.harness.setCalls.at(-1), ['subagentExempt', true], '点击关闭态写回 true')
+  const on = sectionWith({ subagentExempt: true })
+  assert.equal(on.switchFor('subagentExemptLabel').node.props['aria-checked'], true, '显式 true → 开启态')
+  assert.ok(s.found.texts.includes('refuse-compaction.quickReminder'), '提醒句存在')
+  assert.equal(s.loaded.exports.MESSAGES.zh.quickReminder, '模型名没有命中任何配置时将跟随全局配置', '提醒句文案')
+  assert.ok(s.found.ids.has('refuse-compaction.profilesLabel'), '多配置编辑器在本页')
+  assert.equal(s.found.ids.has('refuse-compaction.tierLabel'), false, '档位等设置项不在快速页')
+  assert.equal(s.found.ids.has('refuse-compaction.revealAheadLabel'), false)
+  assert.equal(s.found.buttons.some(b => typeof b.node.props['aria-controls'] === 'string'), false, '快速页没有折叠组')
+  // 词典：中英齐全、键集一致，按 Q3 语义
+  const dicts = s.loaded.exports.MESSAGES
+  for (const locale of ['zh', 'en']) {
+    for (const key of ['subagentExemptLabel', 'subagentExemptDesc']) {
+      assert.ok(typeof dicts[locale][key] === 'string' && dicts[locale][key].length > 0, locale + ' 词典缺 ' + key)
+    }
+  }
+  assert.ok(dicts.zh.subagentExemptLabel.includes('仅引擎自动压缩'))
+  assert.ok(dicts.zh.subagentExemptDesc.includes('compact_subagent'))
+  assert.ok(dicts.zh.subagentExemptDesc.includes('上下文感知'))
+  assert.ok(dicts.zh.subagentExemptDesc.includes('最终防线'))
+  assert.ok(dicts.en.subagentExemptDesc.includes('compact_subagent'))
+  assert.ok(dicts.en.subagentExemptDesc.includes('context awareness'))
+  assert.ok(dicts.en.subagentExemptDesc.includes('final defense line'))
+  assert.deepEqual(Object.keys(dicts.zh).sort(), Object.keys(dicts.en).sort())
+})
+
+test('自定义配置页默认态：顶部「当前修改的配置」选择器默认全局；九组折叠头全在且默认收起，头带实时摘要；收起的组不渲染字段', () => {
+  const s = sectionWith({ tier: 'manual', promptBar: false, spareOverflow: true, guidedCompaction: true, guidedKeepRounds: 3, autoResume: 'continue', warmup: true, contextAware: false, finalDefense: false, outputGuard: 'off', revealAhead: 0.4 }, { tab: 'custom' })
+  const selector = s.selectFor('currentConfigLabel')
+  assert.ok(selector, '选择器存在')
+  assert.equal(selector.props.value, '', '默认全局配置')
+  const options = selector.children.flat(Infinity).filter(c => c && c.tag === 'option')
+  assert.deepEqual(options.map(o => o.props.value), [''], '无命名配置时只有全局配置选项')
+  assert.equal(options[0].children[0], 'refuse-compaction.globalConfigLabel')
+  const headers = s.found.buttons.filter(b => typeof b.node.props['aria-controls'] === 'string' && b.node.props['aria-controls'].startsWith('refuse-compaction-group-'))
+  assert.equal(headers.length, 9, '九组折叠')
+  assert.deepEqual(headers.map(h => h.node.props['aria-controls']), [
+    'refuse-compaction-group-tier', 'refuse-compaction-group-overflow', 'refuse-compaction-group-injection',
+    'refuse-compaction-group-autoResume', 'refuse-compaction-group-warmup', 'refuse-compaction-group-contextAware',
+    'refuse-compaction-group-finalDefense', 'refuse-compaction-group-outputGuard', 'refuse-compaction-group-misc',
+  ])
+  for (const header of headers) {
+    assert.equal(header.node.props['aria-expanded'], false, '默认收起')
+    const svg = header.node.children.find(c => c && c.tag === 'svg')
+    assert.ok(svg, 'chevron 存在')
+    assert.equal(svg.props.style.transform, 'none', '收起时 chevron 不旋转')
+  }
+  // 头不展开也能读懂状态（summary 实时值）
+  assert.ok(headers[0].label.includes('refuse-compaction.groupTierTitle'))
+  assert.ok(headers[0].label.includes('refuse-compaction.tierShortManual'), '档位摘要 = 手动拒绝')
+  assert.ok(headers[0].label.includes('refuse-compaction.outputGuardOff'), '提示条摘要 = 关闭')
+  assert.ok(headers[1].label.includes('refuse-compaction.outputGuardAuto'), '溢出接管摘要 = 开启')
+  assert.ok(headers[2].label.includes('refuse-compaction.guidedKeepRoundsLabel'), '注入开启时摘要有轮数')
+  assert.ok(headers[3].label.includes('refuse-compaction.autoResumeContinue'), '自动恢复摘要 = 只继续')
+  assert.ok(headers[4].label.includes('refuse-compaction.outputGuardAuto'), '预热摘要 = 开启')
+  assert.ok(headers[8].label.includes('refuse-compaction.revealAheadLabel'))
+  // 折叠体未展开：任何设置字段都不渲染
+  for (const key of ['tierLabel', 'promptBarLabel', 'spareOverflowLabel', 'guidedCompactionLabel', 'autoResumeLabel', 'warmupLabel', 'warmupIdleMsLabel', 'contextAwareLabel', 'finalDefenseLabel', 'outputGuardLabel', 'revealAheadLabel']) {
+    assert.equal(s.found.ids.has('refuse-compaction.' + key), false, '收起的组不应渲染 ' + key)
+  }
+  assert.equal(s.found.ids.has('refuse-compaction.subagentExemptLabel'), false, '自定义页不显示 subagentExempt（Q-D）')
+  assert.equal(s.found.inputs.length, 0, '收起态没有任何输入框')
+})
+
+test('快速配置编辑器字段集：name/models + 12 个覆盖字段；移除最近 N 轮参考；三个生效模型字段不出现', () => {
+  const s = sectionWith({ profiles: [{ name: 'A', models: 'basalt/qwen4' }] })
+  const labels = s.found.selects.map(x => x.props['aria-label']).filter(l => typeof l === 'string' && l.startsWith('refuse-compaction.profileOverride'))
+  assert.deepEqual(labels, [
+    'refuse-compaction.profileOverrideTier',
+    'refuse-compaction.profileOverrideSpareOverflow',
+    'refuse-compaction.profileOverrideOverflowTakeover',
+    'refuse-compaction.profileOverridePromptBar',
+    'refuse-compaction.profileOverrideGuidedCompaction',
+    'refuse-compaction.profileOverrideSubagentCompactTool',
+    'refuse-compaction.profileOverrideSelfCompactNeverAutoApprove',
+    'refuse-compaction.profileOverrideSelfCompactTool',
+    'refuse-compaction.profileOverrideAutoResume',
+    'refuse-compaction.profileOverrideWarmup',
+    'refuse-compaction.profileOverrideContextAware',
+    'refuse-compaction.profileOverrideFinalDefense',
+  ], '每行 12 个覆盖下拉（顺序即字段顺序）')
+  assert.ok(s.inputFor('profileNameLabel'), 'name 字段')
+  assert.ok(s.inputFor('profileModelsLabel'), 'models 字段')
+  assert.equal(labels.includes('refuse-compaction.profileOverrideGuidedKeepRounds'), false, '移除 guidedKeepRounds')
+  for (const key of ['warmupModelsLabel', 'contextAwareModelsLabel', 'finalDefenseModelsLabel']) {
+    assert.equal(s.found.ids.has('refuse-compaction.' + key), false, '三个生效模型字段 UI 隐藏（Q-B）')
+  }
+  // 新字段的 select 选项与写回
+  const s2 = sectionWith({ profiles: [{ name: 'A', models: 'basalt/qwen4' }] })
+  const resumeSelect = s2.selectFor('profileOverrideAutoResume')
+  assert.deepEqual(Array.from(resumeSelect.children.flat(Infinity).filter(c => c && c.tag === 'option'), o => o.props.value), ['', 'off', 'continue', 'recover'])
+  resumeSelect.props.onChange({ currentTarget: { value: 'recover' } })
+  let written = JSON.parse(JSON.stringify(s2.harness.setCalls.at(-1)))
+  assert.deepEqual(written, ['profiles', [{ name: 'A', models: 'basalt/qwen4', autoResume: 'recover' }]], 'autoResume 模式按配置覆盖写回')
+  s2.selectFor('profileOverrideWarmup').props.onChange({ currentTarget: { value: 'true' } })
+  written = JSON.parse(JSON.stringify(s2.harness.setCalls.at(-1)))
+  assert.equal(written[1][0].warmup, true, 'warmup 按配置覆盖写回 true')
+  s2.selectFor('profileOverrideContextAware').props.onChange({ currentTarget: { value: 'true' } })
+  written = JSON.parse(JSON.stringify(s2.harness.setCalls.at(-1)))
+  assert.equal(written[1][0].contextAware, true, 'contextAware 按配置覆盖写回 true')
+  s2.selectFor('profileOverrideFinalDefense').props.onChange({ currentTarget: { value: 'false' } })
+  written = JSON.parse(JSON.stringify(s2.harness.setCalls.at(-1)))
+  assert.equal(written[1][0].finalDefense, false, 'false 与未覆盖（undefined）不同')
+})
+
+test('命名配置上限 4 个（含全局共 5 组）：满 4 个禁用新增并提示；3 个时仍可新增第 4 个', () => {
+  const three = sectionWith({ profiles: [1, 2, 3].map(i => ({ name: 'P' + i, models: 'p/m' + i })) })
+  const add3 = three.found.buttons.find(b => b.node.props['aria-label'] === 'refuse-compaction.profileAdd')
+  assert.equal(add3.node.props.disabled, false, '3 个时新增可用')
+  assert.equal(three.found.ids.has('refuse-compaction.profileLimitReached'), false, '未达上限不显示提示')
+  add3.node.props.onClick()
+  assert.equal(three.harness.setCalls.at(-1)[1].length, 4, '3 → 4 写回 4 个配置')
+  const four = sectionWith({ profiles: [1, 2, 3, 4].map(i => ({ name: 'P' + i, models: 'p/m' + i })) })
+  const add4 = four.found.buttons.find(b => b.node.props['aria-label'] === 'refuse-compaction.profileAdd')
+  assert.equal(add4.node.props.disabled, true, '4 个后禁用新增')
+  assert.ok(four.found.texts.includes('refuse-compaction.profileLimitReached'), '显示上限提示')
+  const before = four.harness.setCalls.length
+  add4.node.props.onClick()
+  assert.equal(four.harness.setCalls.length, before, '达上限后点击不写回（5 个被拦住）')
+  assert.equal(four.loaded.exports.PROFILE_LIMIT, 4, '上限 4 个命名配置')
+  assert.equal(four.loaded.exports.MESSAGES.zh.profileLimitReached, '命名配置最多 {n} 个（含全局配置共 5 组）。要新增请先删除一个。')
+})
+
+test('快速配置：profiles 编辑器——空列表/新增/删除/改名/模型路由/12 项覆盖写回（未覆盖存 undefined）', () => {
+  // 空列表：提示 + 新增按钮
+  const empty = sectionWith()
+  assert.ok(empty.found.texts.includes('refuse-compaction.profilesEmpty'))
+  const addBtn = empty.found.buttons.find(b => b.node.props['aria-label'] === 'refuse-compaction.profileAdd')
+  assert.ok(addBtn, '新增配置按钮存在')
+  addBtn.node.props.onClick()
+  let written = JSON.parse(JSON.stringify(empty.harness.setCalls.at(-1)))
+  assert.equal(written[0], 'profiles', '新增写回 form.set(profiles, next)')
+  assert.equal(written[1].length, 1)
+  assert.equal(written[1][0].models, '')
+  assert.equal(typeof written[1][0].name, 'string')
+  assert.ok(written[1][0].name.length > 0, '新增行有默认名称')
+  assert.deepEqual(Object.keys(written[1][0]).sort(), ['models', 'name'], '未覆盖字段不写入（存 undefined）')
+  // 两行：每行一个删除按钮；删除第二行写回只含第一行的数组
+  const two = sectionWith({ profiles: [
+    { name: 'A', models: 'basalt/qwen4, other/model', tier: 'manual' },
+    { name: 'B', models: '' },
+  ] })
+  const removeBtns = two.found.buttons.filter(b => b.node.props['aria-label'] === 'refuse-compaction.profileRemove')
+  assert.equal(removeBtns.length, 2, '每行一个删除按钮')
+  removeBtns[1].node.props.onClick()
+  written = JSON.parse(JSON.stringify(two.harness.setCalls.at(-1)))
+  assert.deepEqual(written, ['profiles', [{ name: 'A', models: 'basalt/qwen4, other/model', tier: 'manual' }]])
+  // 单行：名称/模型受控草稿失焦写回；空名回滚不写
+  const one = sectionWith({ profiles: [{ name: 'A', models: 'basalt/qwen4', tier: 'manual' }] })
+  const nameInput = one.inputFor('profileNameLabel')
+  assert.ok(nameInput, '配置名称输入存在')
+  assert.equal(nameInput.node.props.value, 'A')
+  nameInput.node.props.onBlur({ currentTarget: { value: ' 新名字 ' } })
+  written = JSON.parse(JSON.stringify(one.harness.setCalls.at(-1)))
+  assert.deepEqual(written, ['profiles', [{ name: '新名字', models: 'basalt/qwen4', tier: 'manual' }]], '改名去首尾空白，其余字段保留')
+  const beforeEmptyName = one.harness.setCalls.length
+  nameInput.node.props.onBlur({ currentTarget: { value: '   ' } })
+  assert.equal(one.harness.setCalls.length, beforeEmptyName, '名称必填非空：空名不写回')
+  const modelsInput = one.inputFor('profileModelsLabel')
+  assert.ok(modelsInput, '模型路由输入存在')
+  modelsInput.node.props.onBlur({ currentTarget: { value: 'basalt/qwen4, other/model' } })
+  written = JSON.parse(JSON.stringify(one.harness.setCalls.at(-1)))
+  assert.deepEqual(written, ['profiles', [{ name: 'A', models: 'basalt/qwen4, other/model', tier: 'manual' }]])
+  assert.ok(one.loaded.exports.MESSAGES.zh.profileModelsDesc.includes('优先级 精确 > provider > 通配'))
+  assert.ok(one.loaded.exports.MESSAGES.en.profileModelsDesc.includes('Priority: exact > provider > wildcard'))
+  // 覆盖项：12 个下拉（0.6.4 编辑器字段集）；未覆盖显示「跟随全局」；切换按类型写回，切回删键存 undefined
+  const fields = one.loaded.exports.PROFILE_OVERRIDE_FIELDS
+  assert.equal(fields.length, 12, '精简编辑器 12 个覆盖字段')
+  assert.deepEqual(Array.from(fields, f => f.key), [
+    'tier', 'spareOverflow', 'overflowTakeover', 'promptBar', 'guidedCompaction',
+    'subagentCompactTool', 'selfCompactNeverAutoApprove', 'selfCompactTool',
+    'autoResume', 'warmup', 'contextAware', 'finalDefense',
+  ])
+  const rowSelects = one.found.selects.filter(s => typeof s.props['aria-label'] === 'string' && s.props['aria-label'].startsWith('refuse-compaction.profileOverride'))
+  assert.equal(rowSelects.length, 12, '每行 12 个覆盖下拉')
+  const selectFor = (key) => rowSelects.find(s => s.props['aria-label'] === 'refuse-compaction.' + key)
+  const spareSelect = selectFor('profileOverrideSpareOverflow')
+  const spareOptions = spareSelect.children.flat(Infinity).filter(c => c && c.tag === 'option')
+  assert.deepEqual(Array.from(spareOptions, o => o.props.value), ['', 'true', 'false'])
+  assert.equal(spareOptions[0].children[0], 'refuse-compaction.profileFollowGlobal', '首项 = 跟随全局')
+  assert.equal(spareSelect.props.value, '', '未覆盖字段显示跟随全局')
+  spareSelect.props.onChange({ currentTarget: { value: 'true' } })
+  written = JSON.parse(JSON.stringify(one.harness.setCalls.at(-1)))
+  assert.deepEqual(written[1][0], { name: 'A', models: 'basalt/qwen4', tier: 'manual', spareOverflow: true }, '布尔覆盖写回 true')
+  spareSelect.props.onChange({ currentTarget: { value: 'false' } })
+  written = JSON.parse(JSON.stringify(one.harness.setCalls.at(-1)))
+  assert.equal(written[1][0].spareOverflow, false, 'false 与未覆盖（undefined）不同')
+  spareSelect.props.onChange({ currentTarget: { value: '' } })
+  written = JSON.parse(JSON.stringify(one.harness.setCalls.at(-1)))
+  assert.equal(written[1][0].spareOverflow, undefined, '切回跟随全局 → 字段存 undefined')
+  assert.equal(Object.prototype.hasOwnProperty.call(written[1][0], 'spareOverflow'), false, '实际不保留该键')
+  const resumeSelect = selectFor('profileOverrideAutoResume')
+  const resumeOptions = resumeSelect.children.flat(Infinity).filter(c => c && c.tag === 'option')
+  assert.deepEqual(Array.from(resumeOptions, o => o.props.value), ['', 'off', 'continue', 'recover'])
+  resumeSelect.props.onChange({ currentTarget: { value: 'recover' } })
+  written = JSON.parse(JSON.stringify(one.harness.setCalls.at(-1)))
+  assert.equal(written[1][0].autoResume, 'recover', 'autoResume 覆盖写回字符串')
+  const tierSelect = selectFor('profileOverrideTier')
+  const tierOptions = tierSelect.children.flat(Infinity).filter(c => c && c.tag === 'option')
+  assert.deepEqual(Array.from(tierOptions, o => o.props.value), ['', 'off', 'temporary', 'manual', 'forbid'])
+  assert.equal(tierSelect.props.value, 'manual', '已覆盖字段显示对应值')
+  tierSelect.props.onChange({ currentTarget: { value: 'forbid' } })
+  written = JSON.parse(JSON.stringify(one.harness.setCalls.at(-1)))
+  assert.equal(written[1][0].tier, 'forbid')
+  // 纯函数：applyProfileOverride 支持全部 12 个字段、未覆盖删键
+  const { applyProfileOverride } = one.loaded.exports
+  let entry = { name: 'X', models: 'p/m' }
+  for (const field of fields) {
+    const raw = field.kind === 'boolean' ? 'true' : (field.key === 'autoResume' ? 'recover' : 'forbid')
+    entry = applyProfileOverride(entry, field, raw)
+  }
+  assert.equal(entry.tier, 'forbid')
+  assert.equal(entry.spareOverflow, true)
+  assert.equal(entry.overflowTakeover, true)
+  assert.equal(entry.promptBar, true)
+  assert.equal(entry.guidedCompaction, true)
+  assert.equal(entry.subagentCompactTool, true)
+  assert.equal(entry.selfCompactNeverAutoApprove, true)
+  assert.equal(entry.selfCompactTool, true)
+  assert.equal(entry.autoResume, 'recover')
+  assert.equal(entry.warmup, true)
+  assert.equal(entry.contextAware, true)
+  assert.equal(entry.finalDefense, true)
+  for (const field of fields) entry = applyProfileOverride(entry, field, '')
+  assert.deepEqual(JSON.parse(JSON.stringify(entry)), { name: 'X', models: 'p/m' }, '全部切回跟随全局后只剩 name/models')
+})
+
+test('Section：profiles 重复模型令牌警示横幅——大小写不敏感三档令牌匹配、不阻断保存、同配置内重复不警示', () => {
+  const loaded = loadClient()
+  const { duplicateProfileTokens, profileModelTokens, normalizeProfileEntries, formatProfileConflicts, nextProfileName } = loaded.exports
+  // 令牌拆分：逗号/空格，trim + 小写，空忽略
+  assert.deepEqual(JSON.parse(JSON.stringify(profileModelTokens(' Basalt/Qwen4 ,other/Model  '))), ['basalt/qwen4', 'other/model'])
+  assert.deepEqual(JSON.parse(JSON.stringify(profileModelTokens(''))), [])
+  assert.deepEqual(JSON.parse(JSON.stringify(profileModelTokens(undefined))), [])
+  // 规范化：非数组 → []；非对象元素 → 空条目
+  assert.deepEqual(JSON.parse(JSON.stringify(normalizeProfileEntries(null))), [])
+  assert.deepEqual(JSON.parse(JSON.stringify(normalizeProfileEntries([{ name: 'A', models: 'a/b' }, null, 5]))), [{ name: 'A', models: 'a/b' }, {}, {}])
+  // 重复检测：同一令牌出现在多个配置（大小写不敏感；* / provider 前缀 / provider/model 都算）；同一配置内重复不算；空名条目不算
+  const conflicts = duplicateProfileTokens([
+    { name: 'A', models: 'basalt/qwen4' },
+    { name: 'B', models: 'BASALT/QWEN4, other/model' },
+    { name: 'C', models: 'other/model, no-slash, no-slash' },
+    { name: '', models: 'basalt/qwen4' },
+  ])
+  assert.deepEqual(JSON.parse(JSON.stringify(conflicts)), [
+    { token: 'basalt/qwen4', names: ['A', 'B'] },
+    { token: 'other/model', names: ['B', 'C'] },
+  ], '重复令牌按首次出现顺序，名称留空的条目不计入')
+  assert.deepEqual(JSON.parse(JSON.stringify(duplicateProfileTokens([{ name: 'A', models: 'a/x, a/x' }]))), [], '同一配置内重复不算冲突')
+  assert.deepEqual(JSON.parse(JSON.stringify(duplicateProfileTokens([{ name: 'A', models: '' }, { name: 'B', models: '' }]))), [])
+  assert.deepEqual(JSON.parse(JSON.stringify(duplicateProfileTokens([{ name: 'A', models: 'trail/' }, { name: 'B', models: 'trail/' }]))), [], '残缺路由（trail/）不产生假警示')
+  // 0.6.5 三档令牌：* 与 provider 前缀也可跨配置同档并列
+  assert.deepEqual(JSON.parse(JSON.stringify(duplicateProfileTokens([
+    { name: 'A', models: '*' }, { name: 'B', models: '*' },
+  ]))), [{ token: '*', names: ['A', 'B'] }], '* 通配跨配置重复警示')
+  assert.deepEqual(JSON.parse(JSON.stringify(duplicateProfileTokens([
+    { name: 'A', models: 'basalt' }, { name: 'B', models: 'BASALT, other' },
+  ]))), [{ token: 'basalt', names: ['A', 'B'] }], 'provider 前缀跨配置重复警示')
+  assert.deepEqual(JSON.parse(JSON.stringify(duplicateProfileTokens([
+    { name: 'A', models: 'basalt' }, { name: 'B', models: 'basalt/qwen4' },
+  ]))), [], '不同档令牌不算重复（运行时按优先级取最高）')
+  assert.equal(formatProfileConflicts(conflicts), 'basalt/qwen4 (A / B), other/model (B / C)')
+  // nextProfileName 跳过已占用名称（含 {n} 模板）；退化模板（没有 {n}）不死循环
+  const zhT = (key) => ({ profileDefaultName: '新配置 {n}' }[key] ?? key)
+  assert.equal(nextProfileName([], zhT), '新配置 1')
+  assert.equal(nextProfileName([{ name: '新配置 1' }], zhT), '新配置 2')
+  assert.equal(nextProfileName([], (key) => key), 'profileDefaultName')
+  // 设置页横幅：重复令牌 → 横幅出现（真实词典渲染），且不阻断保存
+  const dup = loadClient()
+  const dupCtx = fakeCtx()
+  dup.exports.apply(dupCtx.ctx)
+  dupCtx.form.getSnapshot = () => ({ ...READY, value: { ...READY.value, profiles: [
+    { name: 'A', models: 'basalt/qwen4' },
+    { name: 'B', models: 'basalt/qwen4' },
+  ] } })
+  const dupProps = dupCtx.settingsSlot.def.inject()
+  dupProps.t = (key) => dup.exports.MESSAGES.zh[key] ?? key
+  const dupFound = collect(dupCtx.settingsSlot.component(dupProps))
+  assert.ok(dupFound.ids.has(dup.exports.MESSAGES.zh.profileConflictBanner), '重复令牌 → 警示横幅出现（aria-label 为横幅词典文本）')
+  assert.ok(dupFound.texts.includes('配置冲突警示'))
+  assert.ok(dupFound.texts.includes('basalt/qwen4 (A / B)'), '横幅列出冲突令牌与配置名')
+  const conflictSelect = dupFound.selects.find(s => s.props['aria-label'] === dup.exports.MESSAGES.zh.profileOverrideSpareOverflow)
+  assert.ok(conflictSelect, '冲突存在时覆盖下拉仍可编辑')
+  conflictSelect.props.onChange({ currentTarget: { value: 'true' } })
+  assert.equal(dupCtx.setCalls.at(-1)[0], 'profiles', '冲突警示不阻断保存')
+  assert.equal(dupCtx.setCalls.at(-1)[1][0].spareOverflow, true)
+  // 无重复 → 无横幅
+  const plain = sectionWith({ profiles: [{ name: 'A', models: 'a/x' }, { name: 'B', models: 'b/y' }] })
+  assert.equal(plain.found.ids.has('refuse-compaction.profileConflictBanner'), false, '无重复令牌 → 不显示横幅')
+  // 同一配置内重复 / 空 models → 不显示横幅
+  const sameRow = sectionWith({ profiles: [{ name: 'A', models: 'a/x, A/X' }, { name: 'B', models: '' }] })
+  assert.equal(sameRow.found.ids.has('refuse-compaction.profileConflictBanner'), false)
+  // 0.6.5：通配 / provider 前缀跨配置重复同样显示横幅（真实词典渲染）
+  const rendered = (profiles) => {
+    const l = loadClient()
+    const c = fakeCtx()
+    l.exports.apply(c.ctx)
+    c.form.getSnapshot = () => ({ ...READY, value: { ...READY.value, profiles } })
+    const p = c.settingsSlot.def.inject()
+    p.t = (key) => l.exports.MESSAGES.zh[key] ?? key
+    return collect(c.settingsSlot.component(p))
+  }
+  assert.ok(rendered([{ name: 'A', models: '*' }, { name: 'B', models: '*' }]).texts.includes('* (A / B)'), '通配重复 → 横幅列出 * 与配置名')
+  assert.ok(rendered([{ name: 'A', models: 'basalt' }, { name: 'B', models: 'basalt' }]).texts.includes('basalt (A / B)'), '前缀重复 → 横幅列出 provider 与配置名')
+})
+
+test('词典：0.6.4 新键中英齐全且键集一致（分页/提醒/当前配置/重置/九组标题/新字段/上限）', () => {
+  const { MESSAGES } = loadClient().exports
+  assert.deepEqual(Object.keys(MESSAGES.zh).sort(), Object.keys(MESSAGES.en).sort(), 'zh/en 键集必须完全一致')
+  const keys = [
+    'subagentExemptLabel', 'subagentExemptDesc',
+    'profilesLabel', 'profilesDesc', 'profilesEmpty', 'profileAdd', 'profileRemove', 'profileDefaultName',
+    'profileNameLabel', 'profileModelsLabel', 'profileModelsDesc', 'profileOverridesLabel', 'profileFollowGlobal',
+    'profileOverrideTier', 'profileOverrideSpareOverflow', 'profileOverrideOverflowTakeover', 'profileOverridePromptBar',
+    'profileOverrideGuidedCompaction', 'profileOverrideSubagentCompactTool',
+    'profileOverrideSelfCompactNeverAutoApprove', 'profileOverrideSelfCompactTool',
+    'profileOverrideAutoResume', 'profileOverrideWarmup', 'profileOverrideContextAware', 'profileOverrideFinalDefense',
+    'profileConflictBanner', 'profileLimitReached',
+    'tabQuick', 'tabCustom', 'quickReminder', 'currentConfigLabel', 'globalConfigLabel', 'currentConfigDesc',
+    'resetToGlobal', 'resetToGlobalTitle',
+    'groupTierTitle', 'groupOverflowTitle', 'groupInjectionTitle', 'groupAutoResumeTitle',
+    'groupWarmupTitle', 'groupContextTitle', 'groupFinalDefenseTitle', 'groupOutputGuardTitle', 'groupMiscTitle',
+    'warmupIdleMsLabel', 'warmupIdleMsDesc', 'warmupAwaitMaxMsLabel', 'warmupAwaitMaxMsDesc',
+  ]
+  for (const locale of ['zh', 'en']) {
+    for (const key of keys) {
+      assert.ok(typeof MESSAGES[locale][key] === 'string' && MESSAGES[locale][key].length > 0, locale + ' 词典缺 ' + key)
+    }
+    assert.equal(Object.prototype.hasOwnProperty.call(MESSAGES[locale], 'profileOverrideGuidedKeepRounds'), false, '已移除精简编辑器的 guidedKeepRounds 标签')
+  }
+  assert.equal(MESSAGES.zh.quickReminder, '模型名没有命中任何配置时将跟随全局配置')
+  assert.equal(MESSAGES.zh.tabQuick, '快速配置（精简）')
+  assert.equal(MESSAGES.zh.tabCustom, '自定义配置（详细）')
+  assert.equal(MESSAGES.zh.currentConfigLabel, '当前修改的配置')
+  assert.equal(MESSAGES.zh.globalConfigLabel, '全局配置')
+  assert.equal(MESSAGES.zh.resetToGlobal, '重置回跟随全局')
+  assert.deepEqual({
+    tier: MESSAGES.zh.groupTierTitle, overflow: MESSAGES.zh.groupOverflowTitle, injection: MESSAGES.zh.groupInjectionTitle,
+    autoResume: MESSAGES.zh.groupAutoResumeTitle, warmup: MESSAGES.zh.groupWarmupTitle, context: MESSAGES.zh.groupContextTitle,
+    finalDefense: MESSAGES.zh.groupFinalDefenseTitle, outputGuard: MESSAGES.zh.groupOutputGuardTitle, misc: MESSAGES.zh.groupMiscTitle,
+  }, {
+    tier: '档位治理', overflow: '溢出与接管', injection: '压缩意图注入',
+    autoResume: '截断自动恢复', warmup: '无感预热', context: '上下文感知',
+    finalDefense: '最终防线', outputGuard: '输出预算守门', misc: '其它',
+  })
+  assert.ok(MESSAGES.zh.subagentExemptLabel.includes('仅引擎自动压缩'))
+  assert.ok(MESSAGES.zh.profilesDesc.includes('优先级 精确 > provider > 通配'))
+  assert.ok(MESSAGES.zh.profilesDesc.includes('* 匹配任意路由'))
+  assert.ok(MESSAGES.en.profilesDesc.includes('Priority: exact > provider > wildcard'))
+  assert.equal(MESSAGES.zh.profileFollowGlobal, '跟随全局')
+  assert.ok(MESSAGES.zh.profileConflictBanner.includes('{tokens}'))
+  assert.ok(MESSAGES.en.profileConflictBanner.includes('{tokens}'))
+  assert.ok(MESSAGES.zh.profileLimitReached.includes('{n}'))
+  assert.ok(MESSAGES.zh.warmupDesc.includes('全局配置开启后对所有模型生效'))
+  assert.ok(!MESSAGES.zh.contextAwareDesc.includes('上下文感知生效模型'), '上下文感知描述不再提已隐藏的生效模型字段')
+  assert.ok(!MESSAGES.zh.finalDefenseDesc.includes('最终防线生效模型'), '最终防线描述不再提已隐藏的生效模型字段')
+  assert.ok(MESSAGES.zh.selfCompactToolDesc.includes('生效配置也开启了最终防线'))
+})
+
+test('Section 加载态 / 不可用态给出提示', () => {
   const { exports } = loadClient()
-  const harness = fakeCtx()
-  exports.apply(harness.ctx)
-  const props = harness.settingsSlot.def.inject()
-  const node = harness.settingsSlot.component(props)
-  const found = collect(node)
-  // 档位下拉：改成 forbid
-  const select = found.selects[0]
-  select.props.onChange({ currentTarget: { value: 'forbid' } })
-  assert.deepEqual(harness.setCalls.at(-1), ['tier', 'forbid'])
-  // 开关：spareOverflow false → true
-  const sw = found.buttons.find(b => b.node.props['aria-label'] === 'refuse-compaction.spareOverflowLabel')
+  const loading = fakeCtx()
+  loading.form.getSnapshot = () => ({ status: 'loading' })
+  exports.apply(loading.ctx)
+  const node = loading.settingsSlot.component(loading.settingsSlot.def.inject())
+  assert.match(collect(node).texts, /loading/)
+
+  const unavail = fakeCtx()
+  unavail.form.getSnapshot = () => ({ status: 'unavailable' })
+  exports.apply(unavail.ctx)
+  const node2 = unavail.settingsSlot.component(unavail.settingsSlot.def.inject())
+  assert.match(collect(node2).texts, /unavailable/)
+})
+
+test('自定义页交互：下拉改档写 form.set(tier)；开关切换写 form.set', () => {
+  const s = sectionWith({}, { tab: 'custom', openDrawers: [0, 1] })
+  const tierSelect = s.selectFor('tierLabel')
+  assert.ok(tierSelect, '档位下拉存在')
+  tierSelect.props.onChange({ currentTarget: { value: 'forbid' } })
+  assert.deepEqual(s.harness.setCalls.at(-1), ['tier', 'forbid'])
+  const sw = s.switchFor('spareOverflowLabel')
   assert.ok(sw, 'spareOverflow 开关存在')
+  assert.equal(sw.node.props['aria-checked'], false, '默认关闭')
   sw.node.props.onClick()
-  assert.deepEqual(harness.setCalls.at(-1), ['spareOverflow', true])
+  assert.deepEqual(s.harness.setCalls.at(-1), ['spareOverflow', true])
+  const pb = s.switchFor('promptBarLabel')
+  assert.ok(pb, 'promptBar 开关存在')
+  assert.equal(pb.node.props['aria-checked'], true, '提示条默认开启')
+  pb.node.props.onClick()
+  assert.deepEqual(s.harness.setCalls.at(-1), ['promptBar', false], '点击开启态写回 false')
 })
 
-test('Section 开关：overflowTakeover 默认关闭，切换写 form.set(overflowTakeover)', () => {
-  const { exports } = loadClient()
-  const harness = fakeCtx()
-  exports.apply(harness.ctx)
-  const node = harness.settingsSlot.component(harness.settingsSlot.def.inject())
-  const found = collect(node)
-  const sw = found.buttons.find(b => b.node.props['aria-label'] === 'refuse-compaction.overflowTakeoverLabel')
+test('自定义页开关：overflowTakeover 默认关闭，切换写 form.set(overflowTakeover)', () => {
+  const s = sectionWith({}, { tab: 'custom', openDrawers: [1] })
+  const sw = s.switchFor('overflowTakeoverLabel')
   assert.ok(sw, 'overflowTakeover 开关存在')
   assert.equal(sw.node.props['aria-checked'], false, '默认关闭')
   sw.node.props.onClick()
-  assert.deepEqual(harness.setCalls.at(-1), ['overflowTakeover', true])
+  assert.deepEqual(s.harness.setCalls.at(-1), ['overflowTakeover', true])
 })
 
-test('Section 条件显示：预热 / 上下文感知关闭时隐藏子项，开启后才显示且仍能写回开关', () => {
-  const off = sectionWith()
+test('自定义页条件显示：预热延迟两项常显、Models 字段隐藏；上下文感知关闭时隐藏子项、开启后工具与模板可用', () => {
+  const off = sectionWith({}, { tab: 'custom', openDrawers: [4, 5] })
   const warmupOff = off.switchFor('warmupLabel')
   assert.ok(warmupOff, 'warmup 开关存在')
   assert.equal(warmupOff.node.props['aria-checked'], false, '预热默认关闭')
-  assert.equal(off.inputFor('warmupModelsLabel'), undefined, '预热关闭 → 不显示 warmupModels')
+  assert.ok(off.inputFor('warmupIdleMsLabel'), 'warmup 关闭时 warmupIdleMs 仍常显')
+  assert.ok(off.inputFor('warmupAwaitMaxMsLabel'), 'warmup 关闭时 warmupAwaitMaxMs 仍常显')
+  assert.equal(off.found.ids.has('refuse-compaction.warmupModelsLabel'), false, 'warmupModels UI 隐藏')
   const awareOff = off.switchFor('contextAwareLabel')
   assert.ok(awareOff, 'contextAware 开关存在')
   assert.equal(awareOff.node.props['aria-checked'], false, '默认关闭')
-  assert.equal(off.inputFor('contextAwareModelsLabel'), undefined, '关闭 → 不显示模型')
+  assert.equal(off.found.ids.has('refuse-compaction.contextAwareModelsLabel'), false, 'contextAwareModels UI 隐藏')
   assert.equal(off.inputFor('contextAwareToolLabel'), undefined, '关闭 → 不显示工具开关')
   assert.equal(off.inputFor('contextAwareNoteLabel'), undefined, '关闭 → 不显示模板')
   warmupOff.node.props.onClick()
@@ -306,38 +697,34 @@ test('Section 条件显示：预热 / 上下文感知关闭时隐藏子项，开
   awareOff.node.props.onClick()
   assert.deepEqual(off.harness.setCalls.at(-1), ['contextAware', true])
 
-  const on = sectionWith({ warmup: true, contextAware: true })
+  const on = sectionWith({ warmup: true, warmupIdleMs: 5000, warmupAwaitMaxMs: 45000, contextAware: true }, { tab: 'custom', openDrawers: [4, 5] })
   assert.equal(on.switchFor('warmupLabel').node.props['aria-checked'], true)
-  assert.equal(on.inputFor('warmupModelsLabel').node.props.value, '*')
+  assert.equal(String(on.inputFor('warmupIdleMsLabel').node.props.value), '5000')
+  assert.equal(String(on.inputFor('warmupAwaitMaxMsLabel').node.props.value), '45000')
   assert.equal(on.switchFor('contextAwareLabel').node.props['aria-checked'], true)
-  const models = on.inputFor('contextAwareModelsLabel')
-  assert.ok(models, 'contextAwareModels 输入存在')
-  assert.equal(models.node.props.value, '*')
+  assert.equal(on.found.ids.has('refuse-compaction.contextAwareModelsLabel'), false, '即使开启也不显示 Models 字段')
   assert.ok(on.switchFor('contextAwareToolLabel'), 'contextAwareTool 开关存在')
+  assert.equal(on.switchFor('contextAwareToolLabel').node.props['aria-checked'], true, '工具默认开')
   assert.ok(on.inputFor('contextAwareNoteLabel'), 'contextAwareNote 模板输入存在')
   on.switchFor('contextAwareLabel').node.props.onClick()
   assert.deepEqual(on.harness.setCalls.at(-1), ['contextAware', false], '关闭写回 false')
 })
 
-test('Section 条件显示：最终防线关闭时隐藏子项；开启后模型/百分比/token 数/模板可用，词典齐全', () => {
-  const off = sectionWith()
+test('自定义页条件显示：最终防线关闭时隐藏子项；开启后百分比/token 数/模板可用，Models 字段隐藏；词典齐全', () => {
+  const off = sectionWith({}, { tab: 'custom', openDrawers: [6] })
   const guard = off.switchFor('finalDefenseLabel')
   assert.ok(guard, 'finalDefense 开关存在')
   assert.equal(guard.node.props['aria-checked'], false, '默认关闭')
-  assert.equal(off.inputFor('finalDefenseModelsLabel'), undefined, '关闭 → 不显示模型')
+  assert.equal(off.found.ids.has('refuse-compaction.finalDefenseModelsLabel'), false, 'finalDefenseModels UI 隐藏')
   assert.equal(off.inputFor('finalDefensePercentLabel'), undefined, '关闭 → 不显示百分比')
   assert.equal(off.inputFor('finalDefenseTokensLabel'), undefined, '关闭 → 不显示 token 数')
   assert.equal(off.inputFor('finalDefenseNoteLabel'), undefined, '关闭 → 不显示模板')
   guard.node.props.onClick()
   assert.deepEqual(off.harness.setCalls.at(-1), ['finalDefense', true])
 
-  const s = sectionWith({ finalDefense: true })
+  const s = sectionWith({ finalDefense: true }, { tab: 'custom', openDrawers: [6] })
   assert.equal(s.switchFor('finalDefenseLabel').node.props['aria-checked'], true)
-  const models = s.inputFor('finalDefenseModelsLabel')
-  assert.ok(models, '开启后 finalDefenseModels 输入存在')
-  assert.equal(models.node.props.value, '*')
-  assert.equal(models.node.props.type, 'text')
-
+  assert.equal(s.found.ids.has('refuse-compaction.finalDefenseModelsLabel'), false, '开启后 Models 字段仍隐藏')
   const percent = s.inputFor('finalDefensePercentLabel')
   assert.ok(percent, 'finalDefensePercent 输入存在')
   assert.equal(percent.node.props.type, 'number')
@@ -347,15 +734,12 @@ test('Section 条件显示：最终防线关闭时隐藏子项；开启后模型
   // Field 的草稿态由 fakeReact 的 useState 保持；直接调用 onBlur 提交草稿初值 0
   percent.node.props.onBlur()
   assert.deepEqual(s.harness.setCalls.at(-1), ['finalDefensePercent', 0])
-
   const tokens = s.inputFor('finalDefenseTokensLabel')
   assert.ok(tokens, 'finalDefenseTokens 输入存在')
   assert.equal(tokens.node.props.type, 'number')
   assert.equal(tokens.node.props.min, 0)
-
   const note = s.inputFor('finalDefenseNoteLabel')
   assert.ok(note, 'finalDefenseNote 模板输入存在')
-
   // 词典中英文都补齐了最终防线文案（缺键会让界面显示 key）
   for (const locale of ['zh', 'en']) {
     const dict = s.loaded.exports.MESSAGES[locale]
@@ -368,23 +752,25 @@ test('Section 条件显示：最终防线关闭时隐藏子项；开启后模型
   assert.deepEqual(Object.keys(s.loaded.exports.MESSAGES.zh).sort(), Object.keys(s.loaded.exports.MESSAGES.en).sort())
 })
 
-test('Section 条件显示：截断后自动恢复 off 隐藏全部子项，continue 只显示次数上限，recover 才显示压缩门槛', () => {
-  const off = sectionWith({ autoResume: 'off' })
-  assert.equal(off.inputFor('autoResumeMaxLabel'), undefined, 'off → 不显示次数上限')
-  assert.equal(off.inputFor('autoResumeMinTailLabel'), undefined, 'off → 不显示压缩门槛')
-  const cont = sectionWith({ autoResume: 'continue' })
+test('自定义页条件显示：截断后自动恢复 off 隐藏子项，continue 只显示次数上限，recover 才显示压缩门槛', () => {
+  const off = sectionWith({ autoResume: 'off' }, { tab: 'custom', openDrawers: [3] })
+  assert.ok(off.selectFor('autoResumeLabel'), 'autoResume 下拉存在')
+  assert.equal(off.found.ids.has('refuse-compaction.autoResumeMaxLabel'), false, 'off → 不显示次数上限')
+  assert.equal(off.found.ids.has('refuse-compaction.autoResumeMinTailLabel'), false, 'off → 不显示压缩门槛')
+  const cont = sectionWith({ autoResume: 'continue' }, { tab: 'custom', openDrawers: [3] })
   assert.ok(cont.inputFor('autoResumeMaxLabel'), 'continue → 显示次数上限')
-  assert.equal(cont.inputFor('autoResumeMinTailLabel'), undefined, 'continue → 不显示只对 recover 有意义的压缩门槛')
-  const rec = sectionWith({ autoResume: 'recover' })
+  assert.equal(cont.found.ids.has('refuse-compaction.autoResumeMinTailLabel'), false, 'continue → 不显示只对 recover 有意义的压缩门槛')
+  const rec = sectionWith({ autoResume: 'recover' }, { tab: 'custom', openDrawers: [3] })
   assert.ok(rec.inputFor('autoResumeMaxLabel'), 'recover → 显示次数上限')
   assert.ok(rec.inputFor('autoResumeMinTailLabel'), 'recover → 显示压缩门槛')
 })
 
-test('Section 条件显示：四个功能彼此独立，只显示已开启功能的子项', () => {
-  const s = sectionWith({ warmup: true, contextAware: false, finalDefense: false, autoResume: 'off', guidedCompaction: false })
-  assert.ok(s.found.ids.has('refuse-compaction.warmupModelsLabel'))
-  assert.equal(s.found.ids.has('refuse-compaction.contextAwareModelsLabel'), false)
-  assert.equal(s.found.ids.has('refuse-compaction.finalDefenseModelsLabel'), false)
+test('自定义页条件显示：四个功能彼此独立，只显示已开启功能的子项', () => {
+  const s = sectionWith({ warmup: true, contextAware: false, finalDefense: false, autoResume: 'off', guidedCompaction: false }, { tab: 'custom', openDrawers: [2, 3, 4, 5, 6] })
+  assert.ok(s.found.ids.has('refuse-compaction.warmupIdleMsLabel'), '预热延迟两项常显')
+  assert.equal(s.found.ids.has('refuse-compaction.contextAwareToolLabel'), false)
+  assert.equal(s.found.ids.has('refuse-compaction.contextAwareNoteLabel'), false)
+  assert.equal(s.found.ids.has('refuse-compaction.finalDefensePercentLabel'), false)
   assert.equal(s.found.ids.has('refuse-compaction.autoResumeMaxLabel'), false)
   assert.equal(s.found.ids.has('refuse-compaction.guidedKeepRoundsLabel'), false)
   assert.equal(s.found.ids.has('refuse-compaction.subagentCompactToolLabel'), false)
@@ -395,77 +781,78 @@ test('Section 条件显示：四个功能彼此独立，只显示已开启功能
   assert.equal(s.found.ids.has('refuse-compaction.selfCompactToolLabel'), false, '显式关闭压缩意图注入 → 新子开关也隐藏')
 })
 
-test('Section：压缩意图注入缺省默认开启，子项默认可见；显式关闭后隐藏并可重新开启', () => {
-  const { exports } = loadClient()
-  const harness = fakeCtx()
-  exports.apply(harness.ctx)
-  let node = harness.settingsSlot.component(harness.settingsSlot.def.inject())
-  let found = collect(node)
-  const switchFor = (key) => found.buttons.find(b => b.node.props['aria-label'] === 'refuse-compaction.' + key)
-  const inputFor = (key) => found.inputs.find(i => i.label === 'refuse-compaction.' + key)
-  const injection = switchFor('guidedCompactionLabel')
+test('自定义页：压缩意图注入缺省默认关闭、子项隐藏；显式关闭 fixture 保持隐藏；开启后子项可见并可重新关闭', () => {
+  // 缺省（配置里没有 guidedCompaction）→ 默认关闭，四个子项全部隐藏
+  const def = sectionWith({}, { tab: 'custom', openDrawers: [2] })
+  let injection = def.switchFor('guidedCompactionLabel')
   assert.ok(injection, '「压缩意图注入」开关存在')
-  assert.equal(injection.node.props['aria-checked'], true, '缺省默认开启（仅字面 false 关闭）')
-  assert.ok(inputFor('guidedKeepRoundsLabel'), '缺省开启 → 显示最近 N 轮参考')
-  assert.ok(switchFor('subagentCompactToolLabel'), '缺省开启 → 显示「子代理压缩工具」子开关')
-  assert.ok(switchFor('selfCompactNeverAutoApproveLabel'), '缺省开启 → 显示 never 自动放行子开关')
-  assert.ok(switchFor('selfCompactToolLabel'), '缺省开启 → 显示「模型自主申请特殊压缩工具」子开关')
-  assert.equal(switchFor('selfCompactToolLabel').node.props['aria-checked'], true, '新子开关缺省默认开')
-  injection.node.props.onClick()
-  assert.deepEqual(harness.setCalls.at(-1), ['guidedCompaction', false], '点击默认开启态写回 guidedCompaction=false')
-  // 显式关闭后的设置快照 → 所有子项隐藏
-  harness.form.getSnapshot = () => ({ ...READY, value: { ...READY.value, guidedCompaction: false } })
-  node = harness.settingsSlot.component(harness.settingsSlot.def.inject())
-  found = collect(node)
-  assert.equal(switchFor('guidedCompactionLabel').node.props['aria-checked'], false)
-  assert.equal(inputFor('guidedKeepRoundsLabel'), undefined, '显式关闭 → 隐藏最近 N 轮参考')
-  for (const key of ['subagentCompactToolLabel', 'selfCompactNeverAutoApproveLabel', 'selfCompactToolLabel']) {
-    assert.equal(switchFor(key), undefined, '显式关闭 → 隐藏 ' + key)
+  assert.equal(injection.node.props['aria-checked'], false, '缺省默认关闭（仅字面 true 开启）')
+  for (const key of ['guidedKeepRoundsLabel', 'subagentCompactToolLabel', 'selfCompactNeverAutoApproveLabel', 'selfCompactToolLabel']) {
+    assert.equal(def.found.ids.has('refuse-compaction.' + key), false, '缺省关闭 → 隐藏 ' + key)
   }
-  // 重新开启后的设置快照 → 子选项出现
-  harness.form.getSnapshot = () => ({ ...READY, value: { ...READY.value, guidedCompaction: true } })
-  node = harness.settingsSlot.component(harness.settingsSlot.def.inject())
-  found = collect(node)
-  assert.equal(switchFor('guidedCompactionLabel').node.props['aria-checked'], true)
-  const rounds = found.inputs.find(i => i.label === 'refuse-compaction.guidedKeepRoundsLabel')
-  assert.ok(rounds, '开启后显示「自动最近 N 轮参考」')
+  injection.node.props.onClick()
+  assert.deepEqual(def.harness.setCalls.at(-1), ['guidedCompaction', true], '点击关闭态写回 guidedCompaction=true')
+  // 显式关闭 fixture：与缺省同形，子项保持隐藏
+  const off = sectionWith({ guidedCompaction: false }, { tab: 'custom', openDrawers: [2] })
+  assert.equal(off.switchFor('guidedCompactionLabel').node.props['aria-checked'], false, '显式 false → 关闭态')
+  for (const key of ['guidedKeepRoundsLabel', 'subagentCompactToolLabel', 'selfCompactNeverAutoApproveLabel', 'selfCompactToolLabel']) {
+    assert.equal(off.found.ids.has('refuse-compaction.' + key), false, '显式关闭 → 隐藏 ' + key)
+  }
+  // 显式开启后的设置快照 → 子选项出现（各自默认值不变）
+  const on = sectionWith({ guidedCompaction: true }, { tab: 'custom', openDrawers: [2] })
+  injection = on.switchFor('guidedCompactionLabel')
+  assert.equal(injection.node.props['aria-checked'], true, '显式 true → 开启态')
+  const rounds = on.inputFor('guidedKeepRoundsLabel')
+  assert.ok(rounds, '开启后显示「自动最近 N 轮参考」（自定义页保留）')
   assert.equal(rounds.node.props.type, 'number')
   assert.equal(String(rounds.node.props.value), '1', '默认 1 轮')
   assert.equal(rounds.node.props.min, 0)
   assert.equal(rounds.node.props.max, 20)
   assert.equal(rounds.node.props.step, 1)
+  for (const key of ['subagentCompactToolLabel', 'selfCompactNeverAutoApproveLabel', 'selfCompactToolLabel']) {
+    assert.ok(on.switchFor(key), '开启后显示子开关 ' + key)
+  }
+  assert.equal(on.switchFor('subagentCompactToolLabel').node.props['aria-checked'], true, '子代理压缩工具缺省开')
+  assert.equal(on.switchFor('selfCompactNeverAutoApproveLabel').node.props['aria-checked'], false, 'never 自动放行缺省关')
+  assert.equal(on.switchFor('selfCompactToolLabel').node.props['aria-checked'], true, '自主特殊压缩工具缺省开')
+  injection.node.props.onClick()
+  assert.deepEqual(on.harness.setCalls.at(-1), ['guidedCompaction', false], '点击开启态写回 guidedCompaction=false')
+  // 词典：中英齐全；描述含「开启会改变压缩语义」声明，去掉默认开启措辞
+  const ex = on.loaded.exports
   for (const locale of ['zh', 'en']) {
     for (const key of ['guidedCompactionLabel', 'guidedCompactionDesc', 'guidedKeepRoundsLabel', 'guidedKeepRoundsDesc']) {
-      assert.ok(typeof exports.MESSAGES[locale][key] === 'string' && exports.MESSAGES[locale][key].length > 0, locale + ' 词典缺 ' + key)
+      assert.ok(typeof ex.MESSAGES[locale][key] === 'string' && ex.MESSAGES[locale][key].length > 0, locale + ' 词典缺 ' + key)
     }
   }
-  assert.ok(exports.MESSAGES.zh.guidedCompactionLabel.includes('压缩意图注入'))
-  assert.ok(!exports.MESSAGES.zh.guidedCompactionLabel.includes('实验'), '中文标签不再带实验措辞')
-  assert.ok(!exports.MESSAGES.en.guidedCompactionLabel.toLowerCase().includes('experimental'), '英文标签不再带 experimental')
+  assert.ok(ex.MESSAGES.zh.guidedCompactionDesc.includes('开启会改变压缩语义'))
+  assert.ok(ex.MESSAGES.zh.guidedCompactionDesc.includes('摘要请求会附加保留意图与最近 N 轮参考块'))
+  assert.ok(ex.MESSAGES.zh.guidedCompactionDesc.includes('摘要与压缩行为不再等于 DSH 原生'))
+  assert.ok(!ex.MESSAGES.zh.guidedCompactionDesc.includes('默认开启'), '中文描述去掉「默认开启」')
+  assert.ok(ex.MESSAGES.en.guidedCompactionDesc.includes('Turning it on changes compaction semantics'))
+  assert.ok(ex.MESSAGES.en.guidedCompactionDesc.includes('no longer behave like native DSH'))
+  assert.ok(!ex.MESSAGES.en.guidedCompactionDesc.includes('On by default'), '英文描述去掉 On by default')
+  assert.ok(ex.MESSAGES.zh.guidedCompactionLabel.includes('压缩意图注入'))
+  assert.ok(!ex.MESSAGES.zh.guidedCompactionLabel.includes('实验'), '中文标签不再带实验措辞')
+  assert.ok(!ex.MESSAGES.en.guidedCompactionLabel.toLowerCase().includes('experimental'), '英文标签不再带 experimental')
 })
 
-test('Section：压缩意图注入子项「子代理压缩工具」——仅总开关开启时可见、默认开、切换写回、词典齐全', () => {
-  // 总开关关闭：子开关隐藏（即使保存值是 true）
-  const gatedOff = sectionWith({ guidedCompaction: false, subagentCompactTool: true })
+test('自定义页：压缩意图注入子项「子代理压缩工具」——仅总开关开启时可见、默认开、切换写回、词典齐全', () => {
+  const gatedOff = sectionWith({ guidedCompaction: false, subagentCompactTool: true }, { tab: 'custom', openDrawers: [2] })
   assert.equal(gatedOff.switchFor('subagentCompactToolLabel'), undefined, '总开关关闭 → 子开关不可见')
-  // 总开关开启、字段缺省 → 默认开
-  const on = sectionWith({ guidedCompaction: true })
+  const on = sectionWith({ guidedCompaction: true }, { tab: 'custom', openDrawers: [2] })
   const sw = on.switchFor('subagentCompactToolLabel')
-  assert.ok(sw, '总开关开启后显示「子代理压缩工具」开关（与最近 N 轮参考同一显示条件）')
+  assert.ok(sw, '总开关开启后显示「子代理压缩工具」开关')
   assert.equal(sw.node.props['aria-checked'], true, '默认开启（配置缺省视为 true）')
   sw.node.props.onClick()
   assert.deepEqual(on.harness.setCalls.at(-1), ['subagentCompactTool', false], '点击开启态写回 false')
-  // 已保存 false → 显示关闭，点击写回 true
-  const off = sectionWith({ guidedCompaction: true, subagentCompactTool: false })
+  const off = sectionWith({ guidedCompaction: true, subagentCompactTool: false }, { tab: 'custom', openDrawers: [2] })
   const swOff = off.switchFor('subagentCompactToolLabel')
   assert.ok(swOff)
   assert.equal(swOff.node.props['aria-checked'], false, '显式 false → 关闭态')
   swOff.node.props.onClick()
   assert.deepEqual(off.harness.setCalls.at(-1), ['subagentCompactTool', true], '点击关闭态写回 true')
-  // 子开关排在最近 N 轮参考附近且不与它冲突：两者同时可见
-  assert.ok(on.inputFor('guidedKeepRoundsLabel'), '最近 N 轮参考仍在')
-  assert.ok(on.switchFor('subagentCompactToolLabel'), '子代理压缩工具开关同时存在')
-  // 词典：两个语言都有且键集合一致
+  assert.ok(on.inputFor('guidedKeepRoundsLabel'), '最近 N 轮参考在自定义页仍显示（总开关开）')
+  assert.ok(on.switchFor('selfCompactNeverAutoApproveLabel'), 'never 自动放行开关同时存在')
   const dicts = on.loaded.exports.MESSAGES
   for (const locale of ['zh', 'en']) {
     for (const key of ['subagentCompactToolLabel', 'subagentCompactToolDesc']) {
@@ -477,27 +864,22 @@ test('Section：压缩意图注入子项「子代理压缩工具」——仅总�
   assert.deepEqual(Object.keys(dicts.zh).sort(), Object.keys(dicts.en).sort())
 })
 
-test('Section：压缩意图注入子项「never 策略自动放行特殊压缩申请」——仅总开关开启时可见、默认关、切换写回、词典齐全', () => {
-  // 总开关关闭：子开关隐藏（即使保存值是 true）
-  const gatedOff = sectionWith({ guidedCompaction: false, selfCompactNeverAutoApprove: true })
+test('自定义页：压缩意图注入子项「never 策略自动放行特殊压缩申请」——仅总开关开启时可见、默认关、切换写回、词典齐全', () => {
+  const gatedOff = sectionWith({ guidedCompaction: false, selfCompactNeverAutoApprove: true }, { tab: 'custom', openDrawers: [2] })
   assert.equal(gatedOff.switchFor('selfCompactNeverAutoApproveLabel'), undefined, '总开关关闭 → 子开关不可见')
-  // 总开关开启、字段缺省 → 默认关
-  const on = sectionWith({ guidedCompaction: true })
+  const on = sectionWith({ guidedCompaction: true }, { tab: 'custom', openDrawers: [2] })
   const sw = on.switchFor('selfCompactNeverAutoApproveLabel')
-  assert.ok(sw, '总开关开启后显示「never 策略自动放行」开关（与子代理压缩工具同一显示条件）')
+  assert.ok(sw, '总开关开启后显示「never 策略自动放行」开关')
   assert.equal(sw.node.props['aria-checked'], false, '默认关闭（配置缺省视为 false）')
   sw.node.props.onClick()
   assert.deepEqual(on.harness.setCalls.at(-1), ['selfCompactNeverAutoApprove', true], '点击关闭态写回 true')
-  // 已保存 true → 显示开启，点击写回 false
-  const onSaved = sectionWith({ guidedCompaction: true, selfCompactNeverAutoApprove: true })
+  const onSaved = sectionWith({ guidedCompaction: true, selfCompactNeverAutoApprove: true }, { tab: 'custom', openDrawers: [2] })
   const swOn = onSaved.switchFor('selfCompactNeverAutoApproveLabel')
   assert.ok(swOn)
   assert.equal(swOn.node.props['aria-checked'], true, '显式 true → 开启态')
   swOn.node.props.onClick()
   assert.deepEqual(onSaved.harness.setCalls.at(-1), ['selfCompactNeverAutoApprove', false], '点击开启态写回 false')
-  // 两个子开关同时可见、互不冲突
   assert.ok(on.switchFor('subagentCompactToolLabel'), '子代理压缩工具开关同时存在')
-  // 词典：两个语言都有且键集合一致
   const dicts = on.loaded.exports.MESSAGES
   for (const locale of ['zh', 'en']) {
     for (const key of ['selfCompactNeverAutoApproveLabel', 'selfCompactNeverAutoApproveDesc']) {
@@ -510,16 +892,16 @@ test('Section：压缩意图注入子项「never 策略自动放行特殊压缩�
   assert.deepEqual(Object.keys(dicts.zh).sort(), Object.keys(dicts.en).sort())
 })
 
-test('Section：压缩意图注入子项「模型自主申请特殊压缩工具」——仅总开关开启时可见、默认开、切换写回、词典齐全', () => {
-  const gatedOff = sectionWith({ guidedCompaction: false })
+test('自定义页：压缩意图注入子项「模型自主申请特殊压缩工具」——仅总开关开启时可见、默认开、切换写回、词典齐全', () => {
+  const gatedOff = sectionWith({ guidedCompaction: false }, { tab: 'custom', openDrawers: [2] })
   assert.equal(gatedOff.switchFor('selfCompactToolLabel'), undefined, '总开关关闭 → 子开关不可见')
-  const on = sectionWith({ guidedCompaction: true })
+  const on = sectionWith({ guidedCompaction: true }, { tab: 'custom', openDrawers: [2] })
   const sw = on.switchFor('selfCompactToolLabel')
   assert.ok(sw, '总开关开启后显示「模型自主申请特殊压缩工具」开关')
   assert.equal(sw.node.props['aria-checked'], true, '默认开启（配置缺省视为 true）')
   sw.node.props.onClick()
   assert.deepEqual(on.harness.setCalls.at(-1), ['selfCompactTool', false], '点击开启态写回 false')
-  const off = sectionWith({ guidedCompaction: true, selfCompactTool: false })
+  const off = sectionWith({ guidedCompaction: true, selfCompactTool: false }, { tab: 'custom', openDrawers: [2] })
   const swOff = off.switchFor('selfCompactToolLabel')
   assert.ok(swOff)
   assert.equal(swOff.node.props['aria-checked'], false, '显式 false → 关闭态')
@@ -539,23 +921,154 @@ test('Section：压缩意图注入子项「模型自主申请特殊压缩工具�
   assert.ok(dicts.zh.selfCompactToolDesc.includes('上下文余量不足时应优先完成交接，随后尝试调用该工具来主导压缩方向'))
   assert.ok(dicts.en.selfCompactToolDesc.includes('request_special_compaction'))
   assert.ok(dicts.en.selfCompactToolDesc.includes('When context headroom is low, prioritize completing the handoff first, then try calling this tool to steer the compaction direction.'))
+  assert.ok(!dicts.zh.selfCompactToolDesc.includes('最终防线生效模型'), '工具描述不再引用已隐藏的生效模型字段')
   assert.deepEqual(Object.keys(dicts.zh).sort(), Object.keys(dicts.en).sort())
 })
 
+test('自定义配置页「当前修改的配置」：命名配置出现在选项；未覆盖项显示全局生效值；修改写为覆盖；重置回跟随全局清除覆盖', () => {
+  const s = sectionWith({
+    tier: 'temporary', promptBar: false, autoResume: 'continue', warmup: true, guidedCompaction: false, finalDefense: false,
+    profiles: [{ name: 'A', models: 'p/m', tier: 'forbid' }],
+  }, { tab: 'custom', target: 'A', openDrawers: [0, 3, 4, 6] })
+  const selector = s.selectFor('currentConfigLabel')
+  assert.equal(selector.props.value, 'A', '选择器回显选中的命名配置')
+  const options = selector.children.flat(Infinity).filter(c => c && c.tag === 'option')
+  assert.deepEqual(options.map(o => o.props.value), ['', 'A'])
+  assert.equal(options[0].children[0], 'refuse-compaction.globalConfigLabel')
+  // 已覆盖项显示覆盖值；未覆盖项显示全局生效值（下拉不含“跟随全局”空项）
+  assert.equal(s.selectFor('tierLabel').props.value, 'forbid', '覆盖值优先')
+  assert.deepEqual(Array.from(s.selectFor('tierLabel').children.flat(Infinity).filter(c => c && c.tag === 'option'), o => o.props.value), ['off', 'temporary', 'manual', 'forbid'])
+  assert.equal(s.selectFor('autoResumeLabel').props.value, 'continue', '未覆盖 → 全局生效值')
+  assert.ok(s.inputFor('autoResumeMaxLabel'), '子项按生效值显示（全局 autoResume=continue → 显示次数上限）')
+  assert.equal(String(s.inputFor('autoResumeMaxLabel').node.props.value), '2', '缺省生效值 2')
+  assert.equal(s.switchFor('warmupLabel').node.props['aria-checked'], true, '未覆盖 warmup → 显示全局 true')
+  assert.equal(s.switchFor('promptBarLabel').node.props['aria-checked'], false, '未覆盖 promptBar → 显示全局 false')
+  // 重置按钮：每个可见设置项都带「重置回跟随全局」；已覆盖可用、未覆盖禁用
+  const resets = s.found.buttons.filter(b => b.label === 'refuse-compaction.resetToGlobal')
+  assert.equal(resets.length, 8, '8 个可见字段各带重置回跟随全局')
+  assert.equal(resets.filter(b => b.node.props.disabled === false).length, 1, '只有已覆盖的 tier 可重置')
+  const tierReset = resets.find(b => b.node.props.disabled === false)
+  tierReset.node.props.onClick()
+  let written = JSON.parse(JSON.stringify(s.harness.setCalls.at(-1)))
+  assert.equal(written[0], 'profiles', '重置写回 profiles（不是全局 unset）')
+  assert.deepEqual(written[1][0], { name: 'A', models: 'p/m' }, '清除该配置里的 tier 覆盖，仅剩 name/models')
+  // 修改未覆盖字段 → 写为该配置的覆盖（不是 form.set 全局键）
+  const before = s.harness.setCalls.length
+  s.switchFor('finalDefenseLabel').node.props.onClick()
+  written = JSON.parse(JSON.stringify(s.harness.setCalls.at(-1)))
+  assert.equal(s.harness.setCalls.length, before + 1, '只写一次')
+  assert.deepEqual(written, ['profiles', [{ name: 'A', models: 'p/m', tier: 'forbid', finalDefense: true }]], '修改未覆盖项 = 写为覆盖')
+  // 覆盖项改值 → 写为该配置的新覆盖
+  s.selectFor('tierLabel').props.onChange({ currentTarget: { value: 'manual' } })
+  written = JSON.parse(JSON.stringify(s.harness.setCalls.at(-1)))
+  assert.equal(written[1][0].tier, 'manual')
+  // 选中全局时：重置按钮 = 恢复默认（form.unset），没有「重置回跟随全局」按钮
+  const g = sectionWith({}, { tab: 'custom', openDrawers: [0] })
+  assert.equal(g.selectFor('currentConfigLabel').props.value, '', '默认全局配置')
+  const globalReset = g.found.buttons.find(b => b.label === 'refuse-compaction.reset' && b.node.props.disabled === false)
+  assert.ok(globalReset, '全局选中时显示「恢复默认」且 READY.user.tier 覆盖可用')
+  globalReset.node.props.onClick()
+  assert.equal(g.harness.unsetCalls.at(-1), 'tier', '全局选中时重置 = form.unset(tier)')
+  assert.equal(g.found.buttons.some(b => b.label === 'refuse-compaction.resetToGlobal'), false, '全局选中时没有「重置回跟随全局」按钮')
+})
 
-test('Section 加载态 / 不可用态给出提示', () => {
-  const { exports } = loadClient()
-  const loading = fakeCtx()
-  loading.form.getSnapshot = () => ({ status: 'loading' })
-  exports.apply(loading.ctx)
-  const node = loading.settingsSlot.component(loading.settingsSlot.def.inject())
-  assert.match(collect(node).texts, /loading/)
+test('两页同步：快速页改名/覆盖 → 自定义页选择器与生效值更新；自定义页覆盖 → 快速页行回显（同一 form 快照）', () => {
+  let snap = { ...READY, value: { ...READY.value, profiles: [{ name: 'A', models: 'p/m' }] } }
+  function wired(initialStates, openDrawers) {
+    const loaded = loadClient({ initialStates, openDrawers })
+    const harness = fakeCtx()
+    harness.form.getSnapshot = () => snap
+    harness.form.set = (id, value) => {
+      harness.setCalls.push([id, value])
+      if (id === 'profiles') snap = { ...snap, value: { ...snap.value, profiles: value } }
+    }
+    loaded.exports.apply(harness.ctx)
+    const found = collect(harness.settingsSlot.component(harness.settingsSlot.def.inject()))
+    return { loaded, harness, found }
+  }
+  // 1) 快速页改名 A → B 写回快照
+  const quick = wired([undefined, undefined, 'quick', ''], [])
+  quick.found.inputs.find(i => i.label === 'refuse-compaction.profileNameLabel').node.props.onBlur({ currentTarget: { value: 'B' } })
+  assert.equal(snap.value.profiles[0].name, 'B', '快速页改名写入 form 快照')
+  // 2) 自定义页从同一快照渲染：选择器出现 B，选中后看到未覆盖项显示全局生效值
+  const custom = wired([undefined, undefined, 'custom', 'B'], [0, 3])
+  const selector = custom.found.selects.find(x => x.props['aria-label'] === 'refuse-compaction.currentConfigLabel')
+  const opts = selector.children.flat(Infinity).filter(c => c && c.tag === 'option')
+  assert.deepEqual(opts.map(o => o.props.value), ['', 'B'], '快速页保存的配置名出现在自定义页选择器')
+  assert.equal(selector.props.value, 'B')
+  const tierSelect = custom.found.selects.find(x => x.props['aria-label'] === 'refuse-compaction.tierLabel')
+  assert.equal(tierSelect.props.value, 'off', '未覆盖项显示全局生效值')
+  // 3) 自定义页修改 → 写为该配置覆盖并进入同一快照
+  tierSelect.props.onChange({ currentTarget: { value: 'forbid' } })
+  assert.equal(JSON.stringify(snap.value.profiles[0]), JSON.stringify({ name: 'B', models: 'p/m', tier: 'forbid' }), '自定义页修改写入同名快照')
+  // 4) 回到快速页渲染：行的 tier 覆盖下拉回显 forbid
+  const quick2 = wired([undefined, undefined, 'quick', ''], [])
+  const tierOverride = quick2.found.selects.find(x => x.props['aria-label'] === 'refuse-compaction.profileOverrideTier')
+  assert.equal(tierOverride.props.value, 'forbid', '快速页覆盖下拉与自定义页同步')
+  // 5) 快速页清空覆盖（切回跟随全局）→ 自定义页选择器仍在，生效值回全局 off
+  tierOverride.props.onChange({ currentTarget: { value: '' } })
+  assert.equal(JSON.stringify(snap.value.profiles[0]), JSON.stringify({ name: 'B', models: 'p/m' }), '快速页清空覆盖写入快照')
+  const custom2 = wired([undefined, undefined, 'custom', 'B'], [0])
+  assert.equal(custom2.found.selects.find(x => x.props['aria-label'] === 'refuse-compaction.tierLabel').props.value, 'off', '自定义页生效值回落到全局')
+})
 
-  const unavail = fakeCtx()
-  unavail.form.getSnapshot = () => ({ status: 'unavailable' })
-  exports.apply(unavail.ctx)
-  const node2 = unavail.settingsSlot.component(unavail.settingsSlot.def.inject())
-  assert.match(collect(node2).texts, /unavailable/)
+test('折叠组（DrawerGroup）：收起不渲染 body；展开渲染子项并旋转 chevron；点击头触发 setOpen；Section 仅展开对应组字段', () => {
+  const child = { tag: 'div', props: { 'aria-label': 'inner' }, children: ['x'] }
+  const closedLoad = loadClient({ captureSetters: true, initialStates: [false] })
+  const closedNode = closedLoad.exports.DrawerGroup({ id: 'g1', title: 'T', summary: 'S', children: [child] })
+  const closedFound = collect(closedNode)
+  assert.equal(closedFound.buttons.length, 1)
+  const header = closedFound.buttons[0]
+  assert.equal(header.node.props['aria-expanded'], false, '默认收起')
+  assert.equal(header.node.props['aria-controls'], 'g1', 'aria-controls 指向 body id')
+  assert.ok(header.label.includes('T'), '头显示标题')
+  assert.ok(header.label.includes('S'), '头带实时状态 summary')
+  assert.equal(closedNode.children[1], null, '收起时 body 不渲染')
+  assert.equal(closedFound.ids.has('inner'), false)
+  assert.equal(header.node.children.find(c => c && c.tag === 'svg').props.style.transform, 'none')
+  header.node.props.onClick()
+  assert.equal(closedLoad.setters[0].calls.at(-1), true, '点击头 toggle → setOpen(true)')
+  const openNode = loadClient({ initialStates: [true] }).exports.DrawerGroup({ id: 'g1', title: 'T', summary: 'S', children: [child] })
+  const openFound = collect(openNode)
+  const openHeader = openFound.buttons[0]
+  assert.equal(openHeader.node.props['aria-expanded'], true)
+  assert.equal(openNode.children[1].props.id, 'g1', 'body 带 id')
+  assert.equal(openFound.ids.has('inner'), true, '展开时渲染子项')
+  assert.equal(openHeader.node.children.find(c => c && c.tag === 'svg').props.style.transform, 'rotate(180deg)', '展开时 chevron 旋转 180°')
+  // Section：只展开第一个组 → 只有该组字段出现
+  const s = sectionWith({}, { tab: 'custom', openDrawers: [0] })
+  assert.ok(s.found.ids.has('refuse-compaction.tierLabel'), '展开的组渲染字段')
+  assert.ok(s.found.ids.has('refuse-compaction.promptBarLabel'))
+  assert.equal(s.found.ids.has('refuse-compaction.spareOverflowLabel'), false, '未展开的组不渲染字段')
+  const tierHeader = s.drawerFor('tier')
+  assert.equal(tierHeader.node.props['aria-expanded'], true)
+  assert.equal(s.drawerFor('overflow').node.props['aria-expanded'], false)
+})
+
+test('自定义页九组展开后覆盖全部 24 个设置项；不出现 subagentExempt 与三个生效模型字段；warmup 延迟两项常显', () => {
+  const allKeys = ['tier', 'promptBar', 'spareOverflow', 'overflowTakeover', 'guidedCompaction', 'guidedKeepRounds', 'subagentCompactTool', 'selfCompactNeverAutoApprove', 'selfCompactTool', 'autoResume', 'autoResumeMax', 'autoResumeMinTail', 'warmup', 'warmupIdleMs', 'warmupAwaitMaxMs', 'contextAware', 'contextAwareTool', 'contextAwareNote', 'finalDefense', 'finalDefensePercent', 'finalDefenseTokens', 'finalDefenseNote', 'outputGuard', 'revealAhead']
+  const s = sectionWith({
+    guidedCompaction: true, autoResume: 'recover', contextAware: true, finalDefense: true,
+  }, { tab: 'custom', openDrawers: [0, 1, 2, 3, 4, 5, 6, 7, 8] })
+  assert.deepEqual(Array.from(s.loaded.exports.SETTING_KEYS).sort(), [...allKeys].sort(), '客户端设置项 = 24 个可覆盖 volatile 键')
+  for (const def of s.loaded.exports.SETTING_FIELDS) {
+    assert.ok(s.found.ids.has('refuse-compaction.' + def.labelKey), '展开后缺少设置项 ' + def.key)
+  }
+  assert.equal(s.found.selects.length, 4, '选择器 + tier + autoResume + outputGuard 三个下拉')
+  assert.equal(s.found.ids.has('refuse-compaction.subagentExemptLabel'), false, 'subagentExempt 不在自定义页（Q-D）')
+  for (const key of ['warmupModelsLabel', 'contextAwareModelsLabel', 'finalDefenseModelsLabel']) {
+    assert.equal(s.found.ids.has('refuse-compaction.' + key), false, 'Models 字段 UI 隐藏（Q-B）: ' + key)
+  }
+  // warmup 关闭时 warmupIdleMs / warmupAwaitMaxMs 仍常显；warmupModels 不出现
+  const off = sectionWith({ warmup: false }, { tab: 'custom', openDrawers: [4] })
+  assert.ok(off.inputFor('warmupIdleMsLabel'), 'warmupIdleMs 常显')
+  assert.ok(off.inputFor('warmupAwaitMaxMsLabel'), 'warmupAwaitMaxMs 常显')
+  assert.equal(String(off.inputFor('warmupIdleMsLabel').node.props.value), '3000')
+  assert.equal(String(off.inputFor('warmupAwaitMaxMsLabel').node.props.value), '60000')
+  assert.equal(off.found.ids.has('refuse-compaction.warmupModelsLabel'), false)
+  // 修改 warmupIdleMs 写全局 form.set
+  off.inputFor('warmupIdleMsLabel').node.props.onBlur()
+  assert.deepEqual(off.harness.setCalls.at(-1), ['warmupIdleMs', 3000], 'number 输入失焦提交数字')
 })
 
 /* -------------------------------------------------------------------------- */
@@ -785,23 +1298,18 @@ test('normalizeNumberInput：解析 + 范围校验（越界/非法 → undefined
 })
 
 test('Field onBlur：number 型解析提交（form.set 收到数字）', () => {
-  const { exports } = loadClient()
-  const harness = fakeCtx()
-  exports.apply(harness.ctx)
-  const props = harness.settingsSlot.def.inject()
-  const node = harness.settingsSlot.component(props)
-  const found = collect(node)
-  const revealInput = found.inputs.find(i => i.label === 'refuse-compaction.revealAheadLabel')
+  const s = sectionWith({ revealAhead: 0.3 }, { tab: 'custom', openDrawers: [8] })
+  const revealInput = s.inputFor('revealAheadLabel')
   assert.ok(revealInput, 'revealAhead 输入框存在')
   assert.equal(revealInput.node.props.type, 'number', '渲染为 number 输入')
   assert.equal(revealInput.node.props.min, 0.02)
   assert.equal(revealInput.node.props.max, 0.95)
-  // 草稿初值 = 当前值；onBlur 直接失焦提交 → form.set('revealAhead', 0.3)
   revealInput.node.props.onBlur()
-  assert.deepEqual(harness.setCalls.at(-1), ['revealAhead', 0.3])
+  assert.deepEqual(s.harness.setCalls.at(-1), ['revealAhead', 0.3])
 })
 
 /* -------------------------------------------------------------------------- */
+/* F1 占用仪表 + F3 动画/* -------------------------------------------------------------------------- */
 /* F1 占用仪表 + F3 动画                                                        */
 /* -------------------------------------------------------------------------- */
 
@@ -889,6 +1397,14 @@ test('F1 仪表渲染：环形 + 压缩点口径文本 + 四档快切（高亮�
     turn: { turn: 3, status: 'closed', steps: [] },
   })
   assert.equal(hidden, null)
+  // 0.6.4：state.json 带会话生效 revealAhead（命名配置覆盖）时优先于表单全局值
+  const profileAhead = loadClient({ initialStates: [{ ...data, occupancy: 0.3, occupancyTokens: 80000, revealAhead: 0.9 }] }).exports.RefuseGauge({
+    t,
+    sessionId: 's1',
+    form: harness.form,
+    turn: { turn: 3, status: 'closed', steps: [] },
+  })
+  assert.notEqual(profileAhead, null, '会话生效 revealAhead=0.9 → 占用 30% 也显示仪表')
   // 无状态（轮询未命中/探查未通过）→ null
   assert.equal(loadClient().exports.RefuseGauge({ t, sessionId: 's1', form: harness.form, turn: { turn: 3, status: 'closed', steps: [] } }), null)
 

@@ -10,6 +10,7 @@ v0.4.0 起还带**压缩意图注入**（0.6.2 起正式功能，**0.6.3 起默�
 
 ## 最近更新
 
+- **0.6.5**：多配置（profiles）路由令牌改三档粒度：`*` 匹配任意路由、不含 `/` 的令牌匹配该 provider 下全部模型、含 `/` 的令牌精确匹配整串；特异性 精确>前缀>通配，同特异性跨配置并列仍计冲突；修复命名配置 models 只写 provider 名时永不命中的问题（如 promptBar/spareOverflow 覆盖不生效）。
 - **0.6.4**：设置页重构为「快速配置 / 自定义配置」两页：快速页最上方为全局子代理豁免开关 + 提醒句 + 多配置编辑器（12 个覆盖字段、命名配置上限 4）；自定义页顶部「当前修改的配置」选择器（默认全局、与快速页双向同步）+ 九块折叠（头部实时摘要、展开才渲染），选中配置直接显示生效值并逐项「重置回跟随全局」；三个「生效模型」字段隐藏且门控不读（deprecated）；warmup/contextAware/finalDefense/autoResume/revealAhead/outputGuard 改会话有效语义（命名配置开=命中路由生效、配置关压过全局开、全局开=全部模型）；profiles 可覆盖键扩展为 24。测试 295 全绿（241 host + 54 client）。
 - **0.6.3**：压缩意图注入（`guidedCompaction`）默认值改回**关闭**（仅显式 `true` 开启；schema 与设置页声明「开启会改变压缩语义」）；新增**子代理豁免**开关（`subagentExempt`，默认开：子代理引擎自动压缩完全交给 DSH 原生，父侧工具/读数上报/上下文感知/最终防线不受影响）；新增**多配置**（`profiles`，volatile 数组 + 设置页自定义编辑器）：按精确 `provider/model` 路由覆盖压缩控制族（单命中单独生效、无命中回退全局、同路由多命中冲突→该会话压缩控制全部停用回退原生，设置页警示横幅不阻断保存）。测试 282 项全绿（235 host + 47 client）。
 - **0.6.2**：压缩意图注入转为正式功能并**默认开启**（仅显式 `guidedCompaction: false` 关闭）；新增子开关 `selfCompactTool`（默认开）控制模型可见的 `request_special_compaction`，最终防线开启且命中当前路由时，工具描述会额外提示先完成交接、收尾再申请特殊压缩；README 增加插件市场 / npm / 内置插件管理器三种安装方式。
@@ -270,7 +271,7 @@ tar -xzf dsh-better-compaction-for-local-0.6.3.tgz \
 | `subagentCompactTool` | `true` | 压缩意图注入的子项（v0.4.19）：开放给主模型的「子代理压缩工具」（`compact_subagent`）。仅「压缩意图注入」开启且本开关为开时注册到父 agent 作用域并可用；默认开启，关闭后工具不可用、已排队待执行的意图在下一个 pre-step 丢弃（why=`tool-disabled`）；总开关关闭时同样失效（why=`guided-disabled`） |
 | `selfCompactNeverAutoApprove` | `false` | 压缩意图注入的子项（v0.6.0）：会话审批策略为 `never` 时，模型的特殊压缩申请（`request_special_compaction`）的实际行为——开启时审批直接通过（插件自行写入 `approval/asked` + `approval/decided` 审计对），特殊压缩随即执行；关闭时审批直接拒绝（与审批服务在 `never` 策略下的确定性行为一致）。策略为 `ask` 时无论此开关如何都走正常审批流程。仅在「压缩意图注入」开启时生效 |
 | `selfCompactTool` | `true` | 压缩意图注入的子项（v0.6.2）：模型自主申请特殊压缩工具（`request_special_compaction`）。仅总开关开启、本开关为开且审批服务在场时注册到主 agent 作用域；默认开启（仅字面 `false` 关闭），关闭后工具不可用、已持有旧定义的调用返回「已关闭」。当本开关与「最终防线」一同开启且当前路由命中「最终防线生效模型」时，工具描述追加英文句「When context headroom is low, prioritize completing the handoff first, then try calling this tool to steer the compaction direction.」 |
-| `profiles` | `[]` | **多配置（v0.6.3，volatile 数组 + 设置页自定义编辑器）**：每条配置含名称、路由令牌（逗号/空格分隔的精确 `provider/model`，大小写不敏感整串相等，不支持子串与 `*`；留空=永不命中）与压缩控制族覆盖（`tier`/`spareOverflow`/`overflowTakeover`/`promptBar`/`guidedCompaction` 及四子项；未填=跟随全局）。命中单条→该会话单独生效；无命中→回退全局；同一路由命中多条→冲突，该会话压缩控制全部停用并回退 DSH 原生（设置页警示横幅，不阻断保存）。主会话在创建/首个 pre-step/插件挂载时解析，子代理仅在豁免关闭时于 `subagent/start` 解析；会话内不重解析，配置改动只影响新对话/重载 |
+| `profiles` | `[]` | **多配置（v0.6.3，volatile 数组 + 设置页自定义编辑器）**：每条配置含名称、路由令牌（逗号/空格分隔，大小写不敏感；三档：`*` 匹配任意路由、不含 `/` 的令牌匹配该 provider 下全部模型、含 `/` 的令牌精确匹配 `provider/model` 整串；特异性 精确>前缀>通配，多配置命中取最高特异性；留空=永不命中）与压缩控制族覆盖（`tier`/`spareOverflow`/`overflowTakeover`/`promptBar`/`guidedCompaction` 及四子项；未填=跟随全局）。命中单条→该会话单独生效；无命中→回退全局；同一路由以最高特异性命中多条→冲突，该会话压缩控制全部停用并回退 DSH 原生（设置页警示横幅，不阻断保存）。主会话在创建/首个 pre-step/插件挂载时解析，子代理仅在豁免关闭时于 `subagent/start` 解析；会话内不重解析，配置改动只影响新对话/重载 |
 | `revealAhead` | `0.2` | F1 占用仪表提前量：距压缩点不足这个比例时在对话流尾部亮出"百分比（token 数）"环形仪表 + 四档快切；未达阈值不展示 |
 | `autoResume` | `off` | 截断自动恢复：回合以「输出 token 上限」结束时自动代发「继续」。`off` / `continue`（只继续）/ `recover`（先压缩被截断轮之前的历史再继续）。**与四档解耦** |
 | `autoResumeMax` | `2` | 连续自动恢复上限；用户自己发消息即重置计数 |

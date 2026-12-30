@@ -4,6 +4,18 @@
 
 ## [Unreleased]
 
+## [0.6.5] - 2026-12-30
+
+### 变更
+
+- 设置页文案更名：「对话内提示条」→「对话内拦截提示条」、多配置覆盖行「提示条」→「拦截提示条」（英文同步 interception prompt bar），与 F1 占用仪表区分。
+- 多配置（profiles）路由令牌改三档粒度：`*` 通配任意路由、不含 `/` 的令牌匹配该 provider 下全部模型、含 `/` 的令牌精确匹配 provider/model 整串；匹配特异性 精确>provider 前缀>通配，多配置命中取最高特异性，同特异性跨配置并列仍视为冲突；修复命名配置 models 只写 provider 名（如 `basalt`）时永不命中、其 promptBar/spareOverflow 等覆盖不生效的问题。
+- 设置页「多配置」与「模型路由」说明同步三档令牌语义和优先级（精确 > provider > 通配；同优先级并列才冲突）；冲突警示覆盖 `*` 与 provider 前缀的同档重复，中英文案同步。
+
+### 修复
+
+- 补回 `package.json` 的 `repository` 字段（指向本 GitHub 仓库）：0.6.4 丢失该字段，插件目录（awesome-dsh-plugin）无法把 npm 包关联回本仓库，插件市场因此不再显示 npm 下载量；0.6.5 发布后随 npm latest 恢复。
+
 ## [0.6.4] - 2026-12-28
 
 ### 新增
